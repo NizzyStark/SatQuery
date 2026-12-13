@@ -190,6 +190,7 @@ class SatQueryAgent:
         images: list[str | Path | dict[str, Any]],
         mode: str = "auto",
         output_dir: str | Path | None = None,
+        dates: list[str] | tuple[str, ...] | None = None,
         **params: Any,
     ) -> dict[str, Any]:
         """Execute the agentic pipeline on input imagery and user query.
@@ -238,15 +239,18 @@ class SatQueryAgent:
             modalities=modalities,
         )
 
-        # Prepare trace input descriptors
-        inputs_meta = [
-            {
+        # Prepare trace input descriptors (including optional acquisition dates)
+        clean_dates = [d.strip() if isinstance(d, str) else "" for d in (dates or [])]
+        inputs_meta = []
+        for i, img in enumerate(image_dicts):
+            entry: dict[str, Any] = {
                 "name": Path(img.get("path", f"image_{i}")).name,
                 "modality": img.get("modality", "unknown"),
                 "size": list(img.get("meta", {}).get("size", (0, 0))),
             }
-            for i, img in enumerate(image_dicts)
-        ]
+            if i < len(clean_dates) and clean_dates[i]:
+                entry["date"] = clean_dates[i]
+            inputs_meta.append(entry)
 
         if conflict_error is not None:
             # Report clear error without guessing
@@ -337,6 +341,7 @@ class SatQueryAgent:
                     diff_threshold=diff_thr,
                     vlm=self.vlm,
                     output_dir=str(out_dir),
+                    dates=clean_dates if any(clean_dates) else None,
                 )
             elif tool_name == "optsar_analyze":
                 targets = validated_params.get("targets", "both")
@@ -404,6 +409,8 @@ class SatQueryAgent:
                 "text": tool_result.text,
                 "overlay": tool_result.overlay_png,
                 "confidence": tool_result.confidence,
+                "vlm_backend": tool_result.stats.get("vlm_backend"),
+                "mock": bool(tool_result.stats.get("vlm_mock", False)),
             },
             "stats": tool_result.stats,
             "latency_s": round(time.perf_counter() - t_start, 2),

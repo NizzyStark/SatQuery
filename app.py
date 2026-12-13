@@ -15,10 +15,13 @@ Implements Step 7:
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import logging
 import os
+import shutil
 import tempfile
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +33,43 @@ from satquery.report import export_json_trace, generate_html_report
 from satquery.validator import validate_inputs
 
 logger = logging.getLogger(__name__)
+
+# Bounded temp-dir tracker so Gradio downloads work without leaking disk space
+_MAX_SESSION_DIRS = 10
+_session_temp_dirs: deque[Path] = deque()
+_agent_singleton: SatQueryAgent | None = None
+
+
+def _register_temp_dir(path: Path) -> None:
+    """Track UI temp directories and prune old ones beyond _MAX_SESSION_DIRS."""
+    _session_temp_dirs.append(path)
+    while len(_session_temp_dirs) > _MAX_SESSION_DIRS:
+        old = _session_temp_dirs.popleft()
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def _cleanup_all_temp_dirs() -> None:
+    """Clean up remaining UI temp directories on process exit."""
+    while _session_temp_dirs:
+        old = _session_temp_dirs.popleft()
+        shutil.rmtree(old, ignore_errors=True)
+
+
+atexit.register(_cleanup_all_temp_dirs)
+
+
+def get_agent() -> SatQueryAgent:
+    """Return a cached SatQueryAgent instance to avoid reloading config per click."""
+    global _agent_singleton
+    if _agent_singleton is None:
+        _agent_singleton = SatQueryAgent()
+    return _agent_singleton
+
+
+def reset_agent() -> None:
+    """Clear the cached agent (useful for tests or reconfiguration)."""
+    global _agent_singleton
+    _agent_singleton = None
 
 # Preset demonstration queries
 EXAMPLE_QUERIES = [
@@ -125,10 +165,13 @@ def analyze_query(
         )
 
     out_dir = Path(tempfile.mkdtemp(prefix="satquery_ui_"))
-    agent = SatQueryAgent(output_dir=out_dir)
+    _register_temp_dir(out_dir)
+    agent = get_agent()
 
     # Load images with tags
     mod_tags = [modality1 if modality1 != "auto" else None, modality2 if modality2 != "auto" else None]
+    raw_dates = [date1.strip(), date2.strip()]
+    active_dates = [d for f, d in zip((file1, file2), raw_dates) if f]
     image_dicts: list[dict[str, Any]] = []
     for i, f_path in enumerate(files):
         tag = mod_tags[i] if i < len(mod_tags) else None
@@ -137,13 +180,17 @@ def analyze_query(
 
     clean_mode = mode.lower().replace("-", "_")
 
-    # Run agent
-    result = agent.run(
-        query=query,
-        images=image_dicts,
-        mode=clean_mode,
-        output_dir=out_dir,
-    )
+    # Run agent with optional acquisition dates
+    run_kwargs: dict[str, Any] = {
+        "query": query,
+        "images": image_dicts,
+        "mode": clean_mode,
+        "output_dir": out_dir,
+    }
+    if any(active_dates):
+        run_kwargs["dates"] = active_dates
+
+    result = agent.run(**run_kwargs)
 
     answer_text = result.get("text", "")
     confidence = float(result.get("confidence", 0.0))
@@ -152,17 +199,30 @@ def analyze_query(
     overlay_img: Image.Image | None = None
     if overlay_path and Path(overlay_path).exists():
         try:
-            overlay_img = Image.open(overlay_path)
+            with Image.open(overlay_path) as im:
+                overlay_img = im.copy()
         except Exception:
             overlay_img = None
 
     trace = result.get("trace", {})
+    outputs_meta = trace.get("outputs", {})
+    stats = result.get("stats", {})
+    vlm_backend = outputs_meta.get("vlm_backend") or stats.get("vlm_backend") or "unknown"
+    is_mock = bool(outputs_meta.get("mock") or stats.get("vlm_mock"))
+
+    if is_mock:
+        answer_text = (
+            "> **Warning — Simulated Mock VLM Mode:** Outputs are placeholders "
+            "(`SATQUERY_MOCK_VLM=1`). Run Ollama (`ollama pull qwen2.5vl:3b`) for real local inference.\n\n"
+            + answer_text
+        )
+
     summary_lines = [
         f"**Selected Task:** `{trace.get('task', 'N/A')}`",
+        f"**VLM Backend:** `{vlm_backend}`{' *(mock)*' if is_mock else ''}",
         f"**Latency:** `{trace.get('latency_s', 0.0)}s`",
         f"**Validation:** `{'Passed' if trace.get('validation', {}).get('passed') else 'Failed'}`",
     ]
-    stats = result.get("stats", {})
     if stats:
         summary_lines.append("**Extracted Metrics:**")
         for k, v in stats.items():
@@ -300,7 +360,19 @@ def main() -> None:
     parser.add_argument("--share", action="store_true", help="Generate public URL (Kaggle/Colab)")
     parser.add_argument("--port", type=int, default=7860, help="Port to bind to")
     parser.add_argument("--server-name", type=str, default="127.0.0.1", help="Server name or IP")
+    parser.add_argument(
+        "--backend",
+        type=str,
+        default=None,
+        choices=["auto", "ollama", "openai", "transformers", "mock"],
+        help="Override VLM backend (default: auto-detect Ollama on CPU / transformers on CUDA)",
+    )
     args = parser.parse_args()
+
+    if args.backend:
+        os.environ["SATQUERY_VLM_BACKEND"] = args.backend
+        if args.backend == "mock":
+            os.environ["SATQUERY_MOCK_VLM"] = "1"
 
     is_kaggle = "KAGGLE_KERNEL_RUN_TYPE" in os.environ
     share_url = args.share or is_kaggle

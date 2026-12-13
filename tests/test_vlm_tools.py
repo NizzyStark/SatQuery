@@ -99,6 +99,151 @@ def test_caption_prompt_variants():
            "remote-sensing" in _CAPTION_PROMPTS["detailed"].lower()
 
 
+def test_vlm_explicit_mock_mode():
+    """Explicit backend='mock' sets mock=True and labels simulated text."""
+    from satquery.vlm import VLMClient
+
+    client = VLMClient(backend="mock")
+    img = Image.new("RGB", (64, 64), color=(34, 139, 34))
+    res = client.generate([img], prompt="Is there water?")
+    assert res["mock"] is True
+    assert res["backend"] == "mock"
+    assert res["text"].startswith("[MOCK]")
+    assert client.is_mock is True
+
+
+def test_vlm_no_silent_mock_on_transformers_failure(monkeypatch):
+    """VLMClient raises RuntimeError instead of silently faking answers on load failure."""
+    from satquery.vlm import VLMClient
+
+    monkeypatch.delenv("SATQUERY_MOCK_VLM", raising=False)
+    monkeypatch.delenv("SATQUERY_OPENAI_BASE_URL", raising=False)
+
+    client = VLMClient(backend="transformers", device="cpu", use_4bit=False)
+    client._torch_available = False  # Simulate missing torch without mock opt-in
+
+    with pytest.raises(RuntimeError, match="PyTorch is not available"):
+        client.generate([Image.new("RGB", (32, 32))], prompt="Describe scene.")
+
+
+def test_vlm_ollama_backend_request(monkeypatch):
+    """Ollama backend posts base64 PNG images to /api/chat and parses response."""
+    import io
+    import urllib.request
+    from satquery.vlm import VLMClient
+
+    monkeypatch.delenv("SATQUERY_MOCK_VLM", raising=False)
+    captured: dict = {}
+
+    class _FakeResp:
+        status = 200
+
+        def __init__(self, payload: dict):
+            self._body = json.dumps(payload).encode("utf-8")
+
+        def read(self):
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_urlopen(req, timeout=None):
+        url = req.full_url
+        if url.endswith("/api/tags"):
+            return _FakeResp({"models": [{"name": "qwen2.5vl:3b"}]})
+        captured["url"] = url
+        captured["payload"] = json.loads(req.data.decode("utf-8"))
+        return _FakeResp({
+            "message": {"content": "Dense coniferous forest adjacent to a river."},
+            "eval_count": 7,
+        })
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    client = VLMClient(backend="ollama", api_base="http://127.0.0.1:11434")
+    res = client.generate([Image.new("RGB", (64, 64), color=(0, 128, 0))], prompt="Describe this image.")
+
+    assert captured["url"] == "http://127.0.0.1:11434/api/chat"
+    assert captured["payload"]["model"] == "qwen2.5vl:3b"
+    assert len(captured["payload"]["messages"][0]["images"]) == 1
+    assert res["backend"] == "ollama"
+    assert res["mock"] is False
+    assert "coniferous forest" in res["text"]
+    assert res["token_count"] == 7
+
+
+def test_vlm_openai_backend_request(monkeypatch):
+    """OpenAI-compatible backend posts data URIs to /chat/completions."""
+    import urllib.request
+    from satquery.vlm import VLMClient
+
+    monkeypatch.delenv("SATQUERY_MOCK_VLM", raising=False)
+    captured: dict = {}
+
+    class _FakeResp:
+        status = 200
+
+        def __init__(self, payload: dict):
+            self._body = json.dumps(payload).encode("utf-8")
+
+        def read(self):
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        captured["payload"] = json.loads(req.data.decode("utf-8"))
+        return _FakeResp({
+            "choices": [{"message": {"content": "Urban settlement detected."}}],
+            "usage": {"completion_tokens": 4},
+        })
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    client = VLMClient(backend="openai", api_base="http://127.0.0.1:8080/v1")
+    res = client.generate([Image.new("RGB", (64, 64))], prompt="What is here?")
+
+    assert captured["url"] == "http://127.0.0.1:8080/v1/chat/completions"
+    assert captured["payload"]["messages"][0]["content"][0]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert res["backend"] == "openai"
+    assert res["mock"] is False
+    assert res["text"] == "Urban settlement detected."
+
+
+def test_is_compatible_peft_adapter_rejects_proxy(tmp_path: Path):
+    """Proxy dummy adapters are rejected while valid PEFT configs pass."""
+    from satquery.vlm import is_compatible_peft_adapter
+
+    proxy_dir = tmp_path / "proxy"
+    proxy_dir.mkdir()
+    (proxy_dir / "adapter_config.json").write_text(
+        json.dumps({"auto_mapping": {"base_model_class": "QwenDecoderLayerProxy"}}),
+        encoding="utf-8",
+    )
+    (proxy_dir / "adapter_model.safetensors").write_bytes(b"fake")
+    ok, reason = is_compatible_peft_adapter(proxy_dir)
+    assert not ok
+    assert "QwenDecoderLayerProxy" in reason
+
+    valid_dir = tmp_path / "real"
+    valid_dir.mkdir()
+    (valid_dir / "adapter_config.json").write_text(
+        json.dumps({"base_model_name_or_path": "Qwen/Qwen2.5-VL-3B-Instruct", "r": 16}),
+        encoding="utf-8",
+    )
+    (valid_dir / "adapter_model.safetensors").write_bytes(b"weights")
+    ok2, _ = is_compatible_peft_adapter(valid_dir)
+    assert ok2
+
+
 # ── Integration tests (require model download) ──────────────────────────
 
 

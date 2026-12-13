@@ -24,8 +24,13 @@ from scipy.ndimage import gaussian_filter, uniform_filter, label as ndimage_labe
 from skimage.filters import threshold_otsu
 from skimage.morphology import opening, closing, disk
 
-from satquery.io import render_for_vlm, render_overlay, percentile_stretch
-from satquery.vlm import VLMClient
+from satquery.io import (
+    percentile_stretch,
+    render_for_vlm,
+    render_overlay,
+    resolve_optical_bands,
+)
+from satquery.vlm import VLMClient, is_compatible_peft_adapter
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +65,11 @@ def get_vlm(
     """
     global _vlm_instance
     if _vlm_instance is None:
+        # Auto-detect default fine-tuned adapter ONLY if it is a genuine, compatible PEFT checkpoint
+        if adapter_path is None:
+            valid_adapter, _ = is_compatible_peft_adapter("models/lora_adapter")
+            if valid_adapter:
+                adapter_path = "models/lora_adapter"
         _vlm_instance = VLMClient(
             model_name=model_name or "Qwen/Qwen2.5-VL-3B-Instruct",
             adapter_path=adapter_path,
@@ -115,6 +125,8 @@ def vqa(
     # Build prompt — frame it for remote-sensing context
     prompt = (
         "You are an expert remote-sensing analyst. "
+        "Carefully examine surface features including water bodies (rivers, lakes, reservoirs, ponds, or standing water), "
+        "vegetation canopy, agricultural land, and built-up infrastructure. "
         "Answer the following question about the satellite/aerial image.\n\n"
         f"Question: {question}\n"
         "Answer:"
@@ -132,7 +144,11 @@ def vqa(
         tool="vqa",
         text=result["text"],
         overlay_png=None,
-        stats={"token_count": result["token_count"]},
+        stats={
+            "token_count": result["token_count"],
+            "vlm_backend": result.get("backend", getattr(vlm_client, "backend", "unknown")),
+            "vlm_mock": bool(result.get("mock", getattr(vlm_client, "is_mock", False))),
+        },
         confidence=result["confidence"],
         params_used={"max_new_tokens": max_new_tokens},
         latency_s=max(0.01, round(latency, 2)),
@@ -207,7 +223,11 @@ def caption(
         tool="caption",
         text=result["text"],
         overlay_png=None,
-        stats={"token_count": result["token_count"]},
+        stats={
+            "token_count": result["token_count"],
+            "vlm_backend": result.get("backend", getattr(vlm_client, "backend", "unknown")),
+            "vlm_mock": bool(result.get("mock", getattr(vlm_client, "is_mock", False))),
+        },
         confidence=result["confidence"],
         params_used={"detail": detail},
         latency_s=max(0.01, round(latency, 2)),
@@ -218,6 +238,16 @@ def caption(
 # ═══════════════════════════════════════════════════════════════════════════
 #  Tool 3 — Change Analyze (Bi-temporal)
 # ═══════════════════════════════════════════════════════════════════════════
+
+
+def _resize_multiband_array(arr: np.ndarray, target_h: int, target_w: int) -> np.ndarray:
+    """Resize a (bands, H, W) array to (bands, target_h, target_w) via bilinear interpolation."""
+    resized_bands = []
+    for b in range(arr.shape[0]):
+        pil_band = Image.fromarray(arr[b].astype(np.float32), mode="F")
+        pil_resized = pil_band.resize((target_w, target_h), resample=Image.Resampling.BILINEAR)
+        resized_bands.append(np.array(pil_resized))
+    return np.stack(resized_bands, axis=0)
 
 
 def _align_pair(
@@ -248,20 +278,94 @@ def _align_pair(
             f"resizing to ({min(w1, w2)}×{min(h1, h2)})."
         )
         target_h, target_w = min(h1, h2), min(w1, w2)
-
-        def _resize_array(arr: np.ndarray, th: int, tw: int) -> np.ndarray:
-            bands = arr.shape[0]
-            resized_bands = []
-            for b in range(bands):
-                pil_band = Image.fromarray(arr[b].astype(np.float32), mode="F")
-                pil_resized = pil_band.resize((tw, th), resample=Image.Resampling.BILINEAR)
-                resized_bands.append(np.array(pil_resized))
-            return np.stack(resized_bands, axis=0)
-
         if (h1, w1) != (target_h, target_w):
-            arr1 = _resize_array(arr1, target_h, target_w)
+            arr1 = _resize_multiband_array(arr1, target_h, target_w)
         if (h2, w2) != (target_h, target_w):
-            arr2 = _resize_array(arr2, target_h, target_w)
+            arr2 = _resize_multiband_array(arr2, target_h, target_w)
+
+    return arr1, arr2, warnings
+
+
+def _align_image_dicts(
+    img1: dict[str, Any],
+    img2: dict[str, Any],
+    match_bands: bool = True,
+) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    """Geospatially co-register two image dicts when GeoTIFF CRS/transform exist.
+
+    - If both images carry valid ``crs`` and ``transform`` metadata and differ in
+      CRS, transform, or grid shape, reprojects ``img2`` onto ``img1``'s exact
+      geospatial grid using ``rasterio.warp.reproject`` (bilinear resampling).
+    - Otherwise falls back to pixel-grid alignment (``_align_pair`` / resize).
+    """
+    arr1 = img1["array"]
+    arr2 = img2["array"]
+    meta1 = img1.get("meta") or {}
+    meta2 = img2.get("meta") or {}
+    crs1, crs2 = meta1.get("crs"), meta2.get("crs")
+    tf1, tf2 = meta1.get("transform"), meta2.get("transform")
+
+    warnings: list[str] = []
+
+    needs_geowarp = (
+        crs1 is not None
+        and crs2 is not None
+        and tf1 is not None
+        and tf2 is not None
+        and (
+            crs1 != crs2
+            or tuple(tf1[:6]) != tuple(tf2[:6])
+            or arr1.shape[1:] != arr2.shape[1:]
+        )
+    )
+
+    if needs_geowarp:
+        try:
+            from affine import Affine
+            from rasterio.crs import CRS
+            from rasterio.warp import Resampling, reproject
+
+            dst_h, dst_w = arr1.shape[1], arr1.shape[2]
+            dst_tf = Affine(*tf1[:6])
+            src_tf = Affine(*tf2[:6])
+            dst_crs = CRS.from_user_input(crs1)
+            src_crs = CRS.from_user_input(crs2)
+
+            warped = np.zeros((arr2.shape[0], dst_h, dst_w), dtype=np.float32)
+            for b in range(arr2.shape[0]):
+                reproject(
+                    source=arr2[b].astype(np.float32),
+                    destination=warped[b],
+                    src_transform=src_tf,
+                    src_crs=src_crs,
+                    dst_transform=dst_tf,
+                    dst_crs=dst_crs,
+                    resampling=Resampling.bilinear,
+                )
+            arr2 = warped
+            warnings.append(
+                f"Geospatially reprojected image 2 ({crs2}) onto image 1 grid ({crs1}, {dst_w}×{dst_h})."
+            )
+        except Exception as exc:
+            logger.warning("GeoTIFF reprojection failed (%s); falling back to pixel resize.", exc)
+            warnings.append(f"GeoTIFF reprojection failed ({exc}); fell back to pixel resize.")
+
+    if match_bands:
+        arr1, arr2, fallback_warns = _align_pair(arr1, arr2)
+        warnings.extend(fallback_warns)
+    else:
+        h1, w1 = arr1.shape[1], arr1.shape[2]
+        h2, w2 = arr2.shape[1], arr2.shape[2]
+        if (h1, w1) != (h2, w2):
+            target_h, target_w = min(h1, h2), min(w1, w2)
+            warnings.append(
+                f"Optical-SAR size mismatch ({w1}×{h1} vs {w2}×{h2}); "
+                f"aligning to ({target_w}×{target_h})."
+            )
+            if (h1, w1) != (target_h, target_w):
+                arr1 = _resize_multiband_array(arr1, target_h, target_w)
+            if (h2, w2) != (target_h, target_w):
+                arr2 = _resize_multiband_array(arr2, target_h, target_w)
 
     return arr1, arr2, warnings
 
@@ -363,6 +467,7 @@ def change_analyze(
     diff_threshold: float | None = None,
     vlm: VLMClient | None = None,
     output_dir: str | None = None,
+    dates: list[str] | tuple[str, ...] | None = None,
 ) -> ToolResult:
     """Bi-temporal change analysis: difference mask + VLM description.
 
@@ -407,10 +512,10 @@ def change_analyze(
     if diff_threshold is not None:
         diff_threshold = float(np.clip(diff_threshold, 0.1, 0.5))
 
-    # ── 1. Align the pair ────────────────────────────────────────────────
-    arr_before = image_dict_before["array"]
-    arr_after = image_dict_after["array"]
-    arr_before, arr_after, align_warnings = _align_pair(arr_before, arr_after)
+    # ── 1. Align the pair (geospatial reprojection when CRS/transform exist) ──
+    arr_before, arr_after, align_warnings = _align_image_dicts(
+        image_dict_before, image_dict_after, match_bands=True
+    )
 
     for w in align_warnings:
         logger.warning("change_analyze alignment: %s", w)
@@ -441,10 +546,15 @@ def change_analyze(
     pil_before = render_for_vlm(image_dict_before)
     pil_after = render_for_vlm(image_dict_after)
 
+    d1 = dates[0].strip() if dates and len(dates) >= 1 and dates[0] else ""
+    d2 = dates[1].strip() if dates and len(dates) >= 2 and dates[1] else ""
+    t1_label = f"Image 1 (acquired {d1})" if d1 else "Image 1"
+    t2_label = f"Image 2 (acquired {d2})" if d2 else "Image 2"
+
     if mode == "describe":
         vlm_prompt = (
             "You are an expert remote-sensing change analyst. "
-            "Image 1 is the earlier image and Image 2 is the later image. "
+            f"{t1_label} is the earlier image and {t2_label} is the later image. "
             f"Approximately {change_pct}% of the area shows change. "
             "Describe what changed and where the changes occurred. "
             "Be specific about locations (upper-left, centre, etc.) and "
@@ -453,7 +563,7 @@ def change_analyze(
     else:  # vqa mode
         vlm_prompt = (
             "You are an expert remote-sensing change analyst. "
-            "Image 1 is the earlier image and Image 2 is the later image. "
+            f"{t1_label} is the earlier image and {t2_label} is the later image. "
             f"Approximately {change_pct}% of the area shows change. "
             f"Answer the following question about the changes:\n\n"
             f"Question: {query}\n"
@@ -463,7 +573,7 @@ def change_analyze(
     vlm_result = vlm_client.generate(
         images=[pil_before, pil_after],
         prompt=vlm_prompt,
-        max_new_tokens=128,
+        max_new_tokens=256,
     )
 
     # ── Confidence ───────────────────────────────────────────────────────
@@ -489,6 +599,9 @@ def change_analyze(
             "threshold_used": round(threshold_used, 4),
             "alignment_warnings": align_warnings,
             "token_count": vlm_result["token_count"],
+            "vlm_backend": vlm_result.get("backend", getattr(vlm_client, "backend", "unknown")),
+            "vlm_mock": bool(vlm_result.get("mock", getattr(vlm_client, "is_mock", False))),
+            **({"dates": [d1, d2]} if (d1 or d2) else {}),
         },
         confidence=round(max(0.0, min(1.0, confidence)), 4),
         params_used={
@@ -508,46 +621,40 @@ def change_analyze(
 
 def _extract_optical_features(
     arr_opt: np.ndarray,
+    band_descriptions: tuple[str, ...] | list[str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, bool]]:
     """Extract water and built-up masks from optical raster data.
 
-    Parameters
-    ----------
-    arr_opt : np.ndarray
-        Optical array of shape (bands, H, W).
-
-    Returns
-    -------
-    water_mask : np.ndarray (H, W) bool
-    buildup_mask : np.ndarray (H, W) bool
-    fallbacks : dict[str, bool]
-        Flags indicating whether fallbacks were used.
+    Uses ``satquery.io.resolve_optical_bands`` so band indices stay consistent
+    with ``render_for_vlm`` across 3-band RGB, 4-5 band BGRN(+SWIR), and
+    12+ band Sentinel-2 GeoTIFFs.
     """
     bands, h, w = arr_opt.shape
     arr = arr_opt.astype(np.float64)
     fallbacks = {"optical_water_fallback": False, "optical_buildup_fallback": False}
 
-    if bands >= 4:
-        # Multispectral (e.g. Sentinel-2: B2=0, B3=1 Green, B4=2 Red, B8=3 NIR)
-        green = arr[1]
-        red = arr[2]
-        nir = arr[3]
+    bmap = resolve_optical_bands(bands, band_descriptions=band_descriptions)
+
+    if bands >= 4 and "nir" in bmap:
+        blue = arr[bmap["blue"]]
+        green = arr[bmap["green"]]
+        red = arr[bmap["red"]]
+        nir = arr[bmap["nir"]]
 
         # NDWI = (Green - NIR) / (Green + NIR)
         denom_water = green + nir + 1e-8
         ndwi = (green - nir) / denom_water
         water_mask = ndwi > 0.0
 
-        if bands >= 5:
-            # SWIR exists (band 4) -> NDBI = (SWIR - NIR) / (SWIR + NIR)
-            swir = arr[4]
+        if "swir" in bmap:
+            swir = arr[bmap["swir"]]
             ndbi = (swir - nir) / (swir + nir + 1e-8)
             buildup_mask = (ndbi > 0.0) & (~water_mask)
         else:
             # 4-band fallback: low NDVI + high visible brightness
             fallbacks["optical_buildup_fallback"] = True
             ndvi = (nir - red) / (nir + red + 1e-8)
-            vis_brightness = (arr[0] + green + red) / 3.0
+            vis_brightness = (blue + green + red) / 3.0
             p70 = float(np.percentile(vis_brightness, 70))
             buildup_mask = (vis_brightness > p70) & (ndvi < 0.2) & (~water_mask)
     elif bands == 3:
@@ -555,7 +662,7 @@ def _extract_optical_features(
         fallbacks["optical_water_fallback"] = True
         fallbacks["optical_buildup_fallback"] = True
 
-        r, g, b = arr[0], arr[1], arr[2]
+        r, g, b = arr[bmap["red"]], arr[bmap["green"]], arr[bmap["blue"]]
         total = r + g + b + 1e-8
         blue_ratio = b / total
 
@@ -745,36 +852,16 @@ def optsar_analyze(
         )
         targets = "both"
 
-    # ── 1. Spatial alignment ─────────────────────────────────────────────
-    arr_opt = image_dict_optical["array"]
-    arr_sar = image_dict_sar["array"]
-
-    h_opt, w_opt = arr_opt.shape[1], arr_opt.shape[2]
-    h_sar, w_sar = arr_sar.shape[1], arr_sar.shape[2]
-    align_warnings: list[str] = []
-
-    if (h_opt, w_opt) != (h_sar, w_sar):
-        target_h, target_w = min(h_opt, h_sar), min(w_opt, w_sar)
-        align_warnings.append(
-            f"Optical-SAR size mismatch ({w_opt}×{h_opt} vs {w_sar}×{h_sar}); "
-            f"aligning to ({target_w}×{target_h})."
-        )
-
-        def _resize_arr(arr: np.ndarray, th: int, tw: int) -> np.ndarray:
-            res_bands = []
-            for b in range(arr.shape[0]):
-                p = Image.fromarray(arr[b].astype(np.float32), mode="F")
-                p_res = p.resize((tw, th), resample=Image.Resampling.BILINEAR)
-                res_bands.append(np.array(p_res))
-            return np.stack(res_bands, axis=0)
-
-        if (h_opt, w_opt) != (target_h, target_w):
-            arr_opt = _resize_arr(arr_opt, target_h, target_w)
-        if (h_sar, w_sar) != (target_h, target_w):
-            arr_sar = _resize_arr(arr_sar, target_h, target_w)
+    # ── 1. Spatial alignment (geospatial reprojection when CRS/transform exist) ──
+    arr_opt, arr_sar, align_warnings = _align_image_dicts(
+        image_dict_optical, image_dict_sar, match_bands=False
+    )
 
     # ── 2–4. Feature extraction ──────────────────────────────────────────
-    opt_water, opt_buildup, fallbacks = _extract_optical_features(arr_opt)
+    opt_band_descs = image_dict_optical.get("meta", {}).get("band_descriptions")
+    opt_water, opt_buildup, fallbacks = _extract_optical_features(
+        arr_opt, band_descriptions=opt_band_descs
+    )
     sar_water, sar_buildup = _extract_sar_features(arr_sar)
 
     # ── 5. Sensor fusion ─────────────────────────────────────────────────
@@ -833,13 +920,14 @@ def optsar_analyze(
         f"- Target analysis focus: {targets}.{query_context}\n\n"
         "Provide a concise summary explaining:\n"
         "1. What each sensor contributes (optical spectral reflectance vs SAR backscatter and physical structure).\n"
-        "2. The spatial distribution of water bodies and built-up infrastructure."
+        "2. The spatial distribution of water bodies and built-up infrastructure.\n"
+        "Conclude with a complete assessment without trailing off."
     )
 
     vlm_result = vlm_client.generate(
         images=[pil_opt, pil_sar],
         prompt=vlm_prompt,
-        max_new_tokens=128,
+        max_new_tokens=256,
     )
 
     # ── Confidence calculation ───────────────────────────────────────────
@@ -858,6 +946,8 @@ def optsar_analyze(
         **fallbacks,
         "alignment_warnings": align_warnings,
         "token_count": vlm_result["token_count"],
+        "vlm_backend": vlm_result.get("backend", getattr(vlm_client, "backend", "unknown")),
+        "vlm_mock": bool(vlm_result.get("mock", getattr(vlm_client, "is_mock", False))),
     }
 
     latency = time.perf_counter() - t0

@@ -81,6 +81,7 @@ def load_image(path: str | Path, modality: str | None = None) -> dict[str, Any]:
             crs_str = src.crs.to_string() if src.crs else None
             transform_tuple = tuple(src.transform) if src.transform else None
             bounds_tuple = tuple(src.bounds) if src.bounds else None
+            band_descs = tuple(d or "" for d in src.descriptions) if src.descriptions else None
             meta = {
                 "bands": int(src.count),
                 "dtype": str(src.dtypes[0]),
@@ -89,6 +90,7 @@ def load_image(path: str | Path, modality: str | None = None) -> dict[str, Any]:
                 "size": (int(src.width), int(src.height)),
                 "bounds": bounds_tuple,
                 "format": src.driver or "GTiff",
+                "band_descriptions": band_descs,
             }
     elif suffix in (".png", ".jpg", ".jpeg", ".bmp", ".webp"):
         with Image.open(file_path) as pil_img:
@@ -124,6 +126,7 @@ def load_image(path: str | Path, modality: str | None = None) -> dict[str, Any]:
         try:
             with rasterio.open(file_path) as src:
                 array = src.read()
+                band_descs = tuple(d or "" for d in src.descriptions) if src.descriptions else None
                 meta = {
                     "bands": int(src.count),
                     "dtype": str(src.dtypes[0]),
@@ -132,6 +135,7 @@ def load_image(path: str | Path, modality: str | None = None) -> dict[str, Any]:
                     "size": (int(src.width), int(src.height)),
                     "bounds": tuple(src.bounds) if src.bounds else None,
                     "format": src.driver or "Raster",
+                    "band_descriptions": band_descs,
                 }
         except Exception:
             with Image.open(file_path) as pil_img:
@@ -183,19 +187,82 @@ def percentile_stretch(
     return (scaled * 255.0).astype(np.uint8)
 
 
+def resolve_optical_bands(
+    bands: int,
+    band_descriptions: tuple[str, ...] | list[str] | None = None,
+) -> dict[str, int]:
+    """Resolve canonical 0-based band indices for optical/multispectral imagery.
+
+    Single source of truth shared by ``render_for_vlm`` and spectral feature
+    extraction in ``satquery.tools``.
+
+    Resolution order:
+    1. Explicit GeoTIFF band descriptions (e.g. ``B2``/``Blue``, ``B3``/``Green``,
+       ``B4``/``Red``, ``B8``/``NIR``, ``B11``/``SWIR``) when present.
+    2. Standard conventions by band count:
+       - 3 bands: RGB (``red=0, green=1, blue=2``)
+       - 4–5 bands: BGRN (+SWIR) (``blue=0, green=1, red=2, nir=3[, swir=4]``)
+       - 12+ bands: Sentinel-2 L1C/L2A (``blue=1 [B2], green=2 [B3], red=3 [B4],
+         nir=7 [B8], swir=10 [B11]``)
+       - 6–11 bands: BGRN+SWIR prefix fallback (``blue=0, green=1, red=2, nir=3, swir=4``)
+    """
+    mapping: dict[str, int] = {}
+
+    if band_descriptions:
+        for idx, raw_desc in enumerate(band_descriptions[:bands]):
+            desc = (raw_desc or "").strip().lower()
+            if not desc:
+                continue
+            if "blue" in desc or desc in ("b2", "b02"):
+                mapping.setdefault("blue", idx)
+            elif "green" in desc or desc in ("b3", "b03"):
+                mapping.setdefault("green", idx)
+            elif "red" in desc and "edge" not in desc or desc in ("b4", "b04"):
+                mapping.setdefault("red", idx)
+            elif "nir" in desc or desc in ("b8", "b08", "b8a"):
+                mapping.setdefault("nir", idx)
+            elif "swir" in desc or desc in ("b11", "b12"):
+                mapping.setdefault("swir", idx)
+
+        if {"red", "green", "blue"}.issubset(mapping):
+            return mapping
+
+    if bands >= 12:
+        # Full Sentinel-2 L1C/L2A ordering: B1=0, B2=1 (Blue), B3=2 (Green),
+        # B4=3 (Red), ..., B8=7 (NIR), ..., B11=10 (SWIR1)
+        defaults = {"blue": 1, "green": 2, "red": 3, "nir": 7, "swir": 10}
+    elif bands >= 5:
+        defaults = {"blue": 0, "green": 1, "red": 2, "nir": 3, "swir": 4}
+    elif bands == 4:
+        # Standard 4-band multispectral (Sentinel-2 10m / PlanetScope / NAIP): B, G, R, NIR
+        defaults = {"blue": 0, "green": 1, "red": 2, "nir": 3}
+    elif bands == 3:
+        defaults = {"red": 0, "green": 1, "blue": 2}
+    elif bands == 2:
+        defaults = {"red": 0, "green": 1, "blue": 0}
+    else:
+        defaults = {"red": 0, "green": 0, "blue": 0}
+
+    for k, v in defaults.items():
+        if v < bands:
+            mapping.setdefault(k, v)
+    return mapping
+
+
 def render_for_vlm(image_dict: dict[str, Any]) -> Image.Image:
     """Render an image dictionary as a 3-channel 8-bit RGB PIL Image for VLM consumption.
 
     Rendering logic:
-    - Sentinel-2 / multispectral (>=4 bands): true colour using bands 4, 3, 2
-      (0-indexed: 3, 2, 1) with 2-98% percentile stretch.
-    - Optical with 3 bands: bands 0, 1, 2 with 2-98% percentile stretch.
+    - Optical / multispectral: uses ``resolve_optical_bands`` (3-band RGB,
+      4-5 band BGRN, 12+ band Sentinel-2 B4/B3/B2, or GeoTIFF band descriptions)
+      with 2-98% percentile stretch.
     - SAR with >=2 bands: R=VV (band 0), G=VH (band 1), B=VV-VH (cross-ratio in dB),
       with 2-98% percentile stretch.
     - SAR or Optical single band: replicate to 3 channels with 2-98% percentile stretch.
     """
     array = image_dict["array"]
     modality = image_dict.get("modality", "optical")
+    band_descs = image_dict.get("meta", {}).get("band_descriptions")
 
     if array.ndim == 2:
         array = array[np.newaxis, ...]
@@ -214,23 +281,15 @@ def render_for_vlm(image_dict: dict[str, Any]) -> Image.Image:
             gray = percentile_stretch(array[0])
             r = g = b = gray
     else:
-        # Optical / multispectral
-        if bands >= 4:
-            # Sentinel-2 true colour: B4 (Red, index 3), B3 (Green, index 2), B2 (Blue, index 1)
-            r = percentile_stretch(array[3])
-            g = percentile_stretch(array[2])
-            b = percentile_stretch(array[1])
-        elif bands == 3:
-            r = percentile_stretch(array[0])
-            g = percentile_stretch(array[1])
-            b = percentile_stretch(array[2])
-        elif bands == 2:
-            r = percentile_stretch(array[0])
-            g = percentile_stretch(array[1])
-            b = percentile_stretch(array[0])
-        else:
+        # Optical / multispectral via unified band resolution
+        if bands == 1:
             gray = percentile_stretch(array[0])
             r = g = b = gray
+        else:
+            bmap = resolve_optical_bands(bands, band_descriptions=band_descs)
+            r = percentile_stretch(array[bmap["red"]])
+            g = percentile_stretch(array[bmap["green"]])
+            b = percentile_stretch(array[bmap["blue"]])
 
     rgb_array = np.stack([r, g, b], axis=-1)
     return Image.fromarray(rgb_array, mode="RGB")

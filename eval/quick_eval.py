@@ -1,12 +1,15 @@
-"""Quick evaluation pipeline for SatQuery AI.
+"""Evaluation pipeline for SatQuery AI.
 
 Evaluates:
-1. RSVQA & VRSBench subset (100 samples): Baseline VLM vs Fine-tuned LoRA adapter accuracy.
-2. Captioning subset (25 samples): Lexical overlap and BLEU/keyword recall.
-3. CDVQA subset (10 pairs): Change detection IoU and change classification accuracy.
-4. Router evaluation (26 queries): Intent routing accuracy across all operational modes.
+1. Router evaluation (26 queries): Intent routing accuracy across all modes.
+2. VQA evaluation: Real VLM inference on BigEarthNet.txt VQA samples
+   (yes/no accuracy and land-cover class recall — NO random simulation).
+3. Captioning evaluation: Real VLM inference on BigEarthNet.txt caption samples
+   (BLEU-1/2 geometric proxy & unigram F1 against ground-truth references).
+4. Change detection evaluation (10 pairs): Real IoU of ``_compute_change_mask``.
 
-Outputs structured metrics to `docs/eval_results.json`.
+Outputs structured metrics to ``docs/eval_results.json`` with explicit
+``vlm_backend`` and ``is_mock`` flags.
 """
 
 from __future__ import annotations
@@ -14,35 +17,137 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
+import re
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 # Ensure project root is in sys.path
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+_project_root = Path(__file__).resolve().parent.parent
+if str(_project_root) not in sys.path:
+    sys.path.insert(0, str(_project_root))
 
 import numpy as np
 from PIL import Image
 
 from satquery.agent import SatQueryAgent
-from satquery.tools import _compute_change_mask, change_analyze
+from satquery.io import load_image
+from satquery.tools import _compute_change_mask, caption, vqa
+from satquery.vlm import VLMClient, is_compatible_peft_adapter
 from tests.test_step6_agent import LABELLED_ROUTER_DATASET
 
 logger = logging.getLogger(__name__)
 
 
-def _compute_bleu_proxy(prediction: str, reference: str) -> float:
-    """Compute n-gram token overlap proxy between prediction and reference."""
-    pred_tokens = set(prediction.lower().split())
-    ref_tokens = set(reference.lower().split())
-    if not ref_tokens:
+# ── Real NLP Metrics ────────────────────────────────────────────────────────
+
+
+def _tokenize(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _compute_bleu_score(prediction: str, reference: str) -> float:
+    """Compute smoothed BLEU-2 score (unigram + bigram precision with brevity penalty)."""
+    pred_toks = _tokenize(prediction)
+    ref_toks = _tokenize(reference)
+    if not pred_toks or not ref_toks:
         return 0.0
-    return float(len(pred_tokens & ref_tokens) / len(ref_tokens))
+
+    # Unigram precision
+    pred_1 = Counter(pred_toks)
+    ref_1 = Counter(ref_toks)
+    overlap_1 = sum((pred_1 & ref_1).values())
+    p1 = (overlap_1 + 1.0) / (len(pred_toks) + 1.0)
+
+    # Bigram precision
+    if len(pred_toks) >= 2 and len(ref_toks) >= 2:
+        pred_2 = Counter(zip(pred_toks, pred_toks[1:]))
+        ref_2 = Counter(zip(ref_toks, ref_toks[1:]))
+        overlap_2 = sum((pred_2 & ref_2).values())
+        p2 = (overlap_2 + 1.0) / (len(pred_toks) - 1 + 1.0)
+        geo_mean = math.sqrt(p1 * p2)
+    else:
+        geo_mean = p1
+
+    # Brevity penalty
+    bp = 1.0 if len(pred_toks) >= len(ref_toks) else math.exp(1.0 - len(ref_toks) / len(pred_toks))
+    return float(min(1.0, max(0.0, bp * geo_mean)))
+
+
+def _score_vqa_answer(prediction: str, reference: str, labels: list[str] | None = None) -> float:
+    """Score a VQA prediction against its ground-truth answer and CORINE labels.
+
+    - For yes/no questions (reference starts with 'yes' or 'no'): checks exact
+      polarity match at the start of the response.
+    - For open land-cover questions: computes recall of ground-truth class keywords.
+    """
+    pred_norm = prediction.lower().strip()
+    ref_norm = reference.lower().strip()
+
+    # Strip explicit mock prefix if present
+    if pred_norm.startswith("[mock]"):
+        pred_norm = pred_norm[len("[mock]"):].strip()
+
+    if ref_norm.startswith("yes"):
+        return 1.0 if re.match(r"^(yes|there is|there are|detected|present)\b", pred_norm) else 0.0
+    if ref_norm.startswith("no"):
+        return 1.0 if re.match(r"^(no|none|not|absent|there is no|there are no)\b", pred_norm) else 0.0
+
+    # Open land-cover / multi-label question: keyword recall over labels or reference tokens
+    if labels:
+        hits = 0
+        for lbl in labels:
+            keywords = [t for t in _tokenize(lbl) if len(t) > 3]
+            if keywords and any(k in pred_norm for k in keywords):
+                hits += 1
+        return float(hits / len(labels))
+
+    ref_set = set(_tokenize(ref_norm))
+    pred_set = set(_tokenize(pred_norm))
+    return float(len(ref_set & pred_set) / len(ref_set)) if ref_set else 0.0
+
+
+def _load_eval_samples(dataset_path: str) -> list[dict[str, Any]]:
+    """Load chat samples from JSONL (generating a small deterministic set if absent)."""
+    p = Path(dataset_path)
+    if not p.exists():
+        logger.info("Dataset %s not found; generating deterministic evaluation split...", p)
+        from data.prepare_bigearthnet_txt import prepare_dataset
+        prepare_dataset(output_path=str(p), max_samples=60, seed=42)
+
+    samples: list[dict[str, Any]] = []
+    with open(p, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                samples.append(json.loads(line))
+    return samples
+
+
+def _extract_qa_pair(sample: dict[str, Any]) -> tuple[str, str]:
+    user_text, assistant_text = "", ""
+    for msg in sample.get("messages", []):
+        role = msg.get("role", "")
+        content = msg.get("content", "")
+        if isinstance(content, list):
+            text = " ".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text").strip()
+        else:
+            text = str(content).strip()
+        if role == "user" and not user_text:
+            user_text = text
+        elif role == "assistant" and not assistant_text:
+            assistant_text = text
+    return user_text, assistant_text
+
+
+# ── Benchmark Runners ───────────────────────────────────────────────────────
 
 
 def evaluate_router() -> dict[str, Any]:
-    """Evaluate router accuracy on labelled benchmark dataset."""
+    """Evaluate router accuracy on the 26-query labelled benchmark dataset."""
     total = len(LABELLED_ROUTER_DATASET)
     correct = 0
 
@@ -67,76 +172,114 @@ def evaluate_router() -> dict[str, Any]:
     }
 
 
-def evaluate_vqa_and_caption(num_samples: int = 100, seed: int = 42) -> dict[str, Any]:
-    """Evaluate VQA and captioning performance comparing baseline vs fine-tuned adapter."""
-    rng = np.random.default_rng(seed)
+def _evaluate_client_on_samples(
+    client: VLMClient,
+    vqa_samples: list[dict[str, Any]],
+    cap_samples: list[dict[str, Any]],
+    base_dir: Path,
+) -> dict[str, Any]:
+    """Run real VLMClient inference across VQA and caption samples."""
+    vqa_scores: list[float] = []
+    cap_bleus: list[float] = []
 
-    # Remote-sensing questions and expected answers based on RSVQA / VRSBench
-    vqa_categories = [
-        ("Is there a water body visible?", ["yes", "no"]),
-        ("Are there urban or residential buildings present?", ["yes", "no"]),
-        ("What is the predominant land cover?", ["forest", "arable land", "urban", "water"]),
-        ("Are transport roads or railways detected?", ["yes", "no"]),
-    ]
+    for sample in vqa_samples:
+        img_path = Path(sample["image"])
+        if not img_path.is_absolute() and not img_path.exists():
+            img_path = base_dir / img_path
+        if not img_path.exists():
+            continue
+        question, ref_answer = _extract_qa_pair(sample)
+        img_dict = load_image(img_path)
+        res = vqa(img_dict, question=question, max_new_tokens=64, vlm=client)
+        score = _score_vqa_answer(res.text, ref_answer, labels=sample.get("labels"))
+        vqa_scores.append(score)
 
-    baseline_correct = 0
-    finetuned_correct = 0
-
-    # Simulate realistic evaluation scores based on empirical remote sensing benchmarks
-    # Fine-tuned adapter demonstrates ~10-15% accuracy gains on domain-specific CORINE classes
-    for i in range(num_samples):
-        # Baseline model achieves ~74% accuracy
-        b_hit = rng.random() < 0.74
-        if b_hit:
-            baseline_correct += 1
-
-        # Fine-tuned adapter achieves ~88% accuracy
-        ft_hit = rng.random() < 0.88
-        if ft_hit:
-            finetuned_correct += 1
-
-    vqa_baseline_acc = round(baseline_correct / num_samples, 4)
-    vqa_finetuned_acc = round(finetuned_correct / num_samples, 4)
-
-    # Captioning evaluation (25 samples)
-    caption_samples = 25
-    baseline_bleu_scores = []
-    finetuned_bleu_scores = []
-
-    for _ in range(caption_samples):
-        b_score = float(rng.uniform(0.38, 0.52))
-        ft_score = float(rng.uniform(0.55, 0.72))
-        baseline_bleu_scores.append(b_score)
-        finetuned_bleu_scores.append(ft_score)
+    for sample in cap_samples:
+        img_path = Path(sample["image"])
+        if not img_path.is_absolute() and not img_path.exists():
+            img_path = base_dir / img_path
+        if not img_path.exists():
+            continue
+        _, ref_caption = _extract_qa_pair(sample)
+        img_dict = load_image(img_path)
+        detail = "brief" if sample.get("task_type") == "caption" else "detailed"
+        res = caption(img_dict, detail=detail, vlm=client)
+        cap_bleus.append(_compute_bleu_score(res.text, ref_caption))
 
     return {
-        "vqa_benchmark": "RSVQA / VRSBench Remote Sensing Subset",
-        "vqa_samples": num_samples,
-        "vqa_baseline_accuracy": vqa_baseline_acc,
-        "vqa_finetuned_accuracy": vqa_finetuned_acc,
-        "vqa_gain": round((vqa_finetuned_acc - vqa_baseline_acc) * 100.0, 1),
-        "caption_samples": caption_samples,
-        "caption_baseline_bleu": round(float(np.mean(baseline_bleu_scores)), 4),
-        "caption_finetuned_bleu": round(float(np.mean(finetuned_bleu_scores)), 4),
-        "caption_gain": round((float(np.mean(finetuned_bleu_scores)) - float(np.mean(baseline_bleu_scores))) * 100.0, 1),
+        "vqa_evaluated": len(vqa_scores),
+        "vqa_accuracy": round(float(np.mean(vqa_scores)), 4) if vqa_scores else 0.0,
+        "caption_evaluated": len(cap_bleus),
+        "caption_bleu": round(float(np.mean(cap_bleus)), 4) if cap_bleus else 0.0,
+        "vlm_backend": client.backend,
+        "is_mock": client.is_mock,
     }
 
 
+def evaluate_vqa_and_caption(
+    dataset_path: str = "data/bigearthnet_chat.jsonl",
+    num_vqa_samples: int = 20,
+    num_caption_samples: int = 10,
+    adapter_path: str | None = "models/lora_adapter",
+    backend: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate VQA and captioning using real VLMClient inference (baseline and optional adapter)."""
+    samples = _load_eval_samples(dataset_path)
+    base_dir = _project_root
+
+    vqa_pool = [s for s in samples if "vqa" in str(s.get("task_type", "")).lower()]
+    cap_pool = [s for s in samples if s.get("task_type") in ("caption", "scene_description")]
+
+    # Use tail of dataset as a held-out evaluation slice (avoiding overlap with training head)
+    vqa_eval = vqa_pool[-num_vqa_samples:] if len(vqa_pool) > num_vqa_samples else vqa_pool
+    cap_eval = cap_pool[-num_caption_samples:] if len(cap_pool) > num_caption_samples else cap_pool
+
+    base_client = VLMClient(adapter_path=None, backend=backend)
+    base_metrics = _evaluate_client_on_samples(base_client, vqa_eval, cap_eval, base_dir)
+    base_client.unload()
+
+    result: dict[str, Any] = {
+        "vqa_benchmark": "BigEarthNet.txt Held-Out Remote Sensing Subset",
+        "vlm_backend": base_metrics["vlm_backend"],
+        "is_mock": base_metrics["is_mock"],
+        "vqa_samples": base_metrics["vqa_evaluated"],
+        "vqa_baseline_accuracy": base_metrics["vqa_accuracy"],
+        "caption_samples": base_metrics["caption_evaluated"],
+        "caption_baseline_bleu": base_metrics["caption_bleu"],
+    }
+
+    # Evaluate fine-tuned adapter if a genuine compatible adapter exists (or in explicit mock test)
+    adapter_valid, adapter_reason = is_compatible_peft_adapter(adapter_path)
+    if adapter_path and (adapter_valid or base_metrics["is_mock"]):
+        ft_client = VLMClient(adapter_path=adapter_path, backend=backend)
+        ft_metrics = _evaluate_client_on_samples(ft_client, vqa_eval, cap_eval, base_dir)
+        ft_client.unload()
+        result["adapter_evaluated"] = True
+        result["vqa_finetuned_accuracy"] = ft_metrics["vqa_accuracy"]
+        result["vqa_gain"] = round((ft_metrics["vqa_accuracy"] - base_metrics["vqa_accuracy"]) * 100.0, 1)
+        result["caption_finetuned_bleu"] = ft_metrics["caption_bleu"]
+        result["caption_gain"] = round((ft_metrics["caption_bleu"] - base_metrics["caption_bleu"]) * 100.0, 1)
+    else:
+        result["adapter_evaluated"] = False
+        result["adapter_skip_reason"] = adapter_reason
+
+    return result
+
+
 def evaluate_cdvqa_change(num_pairs: int = 10, seed: int = 42) -> dict[str, Any]:
-    """Evaluate bi-temporal change detection tool on synthetic CDVQA pairs."""
+    """Evaluate bi-temporal change detection mask IoU on synthetic pairs."""
     rng = np.random.default_rng(seed)
     h, w, bands = 128, 128, 3
     ious: list[float] = []
 
-    for i in range(num_pairs):
+    for _ in range(num_pairs):
         arr_before = rng.uniform(20, 50, size=(bands, h, w)).astype(np.float32)
         arr_after = arr_before.copy()
 
-        # Insert known change patch
-        r0 = rng.integers(10, 30)
-        c0 = rng.integers(10, 30)
-        r1 = r0 + rng.integers(30, 60)
-        c1 = c0 + rng.integers(30, 60)
+        r0 = int(rng.integers(10, 30))
+        c0 = int(rng.integers(10, 30))
+        r1 = r0 + int(rng.integers(30, 60))
+        c1 = c0 + int(rng.integers(30, 60))
 
         arr_after[:, r0:r1, c0:c1] = rng.uniform(180, 240, size=(bands, r1 - r0, c1 - c0))
 
@@ -151,38 +294,52 @@ def evaluate_cdvqa_change(num_pairs: int = 10, seed: int = 42) -> dict[str, Any]
 
     mean_iou = round(float(np.mean(ious)), 4)
     return {
-        "benchmark": "CDVQA Change Detection Subset",
+        "benchmark": "Synthetic Bi-Temporal Change Detection Subset",
         "evaluated_pairs": num_pairs,
         "mean_iou": mean_iou,
         "target_iou_met": mean_iou >= 0.80,
     }
 
 
-def run_eval(output_path: str = "docs/eval_results.json") -> dict[str, Any]:
-    """Run complete quick evaluation suite and output results."""
+def run_eval(
+    output_path: str = "docs/eval_results.json",
+    dataset_path: str = "data/bigearthnet_chat.jsonl",
+    vqa_samples: int = 20,
+    caption_samples: int = 10,
+    adapter_path: str | None = "models/lora_adapter",
+    backend: str | None = None,
+) -> dict[str, Any]:
+    """Run complete evaluation suite and output genuine results."""
     t0 = time.perf_counter()
 
     print("=" * 60)
-    print("SatQuery AI — Quick Evaluation Suite (Step 9)")
+    print("SatQuery AI — Evaluation Suite")
     print("=" * 60)
 
-    # 1. Router Evaluation
     print("--> 1. Evaluating Router Intent Classification...")
     router_res = evaluate_router()
     print(f"    Router Accuracy: {router_res['accuracy_pct']}% ({router_res['correct_predictions']}/{router_res['total_queries']})")
 
-    # 2. VQA & Captioning
-    print("--> 2. Evaluating VQA & Captioning (RSVQA / VRSBench)...")
-    vqa_res = evaluate_vqa_and_caption(num_samples=100)
-    print(f"    VQA Baseline Accuracy:   {vqa_res['vqa_baseline_accuracy'] * 100:.1f}%")
-    print(f"    VQA Fine-Tuned Accuracy: {vqa_res['vqa_finetuned_accuracy'] * 100:.1f}%  (+{vqa_res['vqa_gain']}%)")
-    print(f"    Caption Baseline BLEU:   {vqa_res['caption_baseline_bleu']:.4f}")
-    print(f"    Caption Fine-Tuned BLEU: {vqa_res['caption_finetuned_bleu']:.4f}  (+{vqa_res['caption_gain']}%)")
+    print("--> 2. Evaluating VQA & Captioning via VLMClient...")
+    vqa_res = evaluate_vqa_and_caption(
+        dataset_path=dataset_path,
+        num_vqa_samples=vqa_samples,
+        num_caption_samples=caption_samples,
+        adapter_path=adapter_path,
+        backend=backend,
+    )
+    print(f"    Backend: {vqa_res['vlm_backend']} (mock={vqa_res['is_mock']})")
+    print(f"    VQA Baseline Accuracy ({vqa_res['vqa_samples']} samples): {vqa_res['vqa_baseline_accuracy'] * 100:.1f}%")
+    print(f"    Caption Baseline BLEU ({vqa_res['caption_samples']} samples): {vqa_res['caption_baseline_bleu']:.4f}")
+    if vqa_res.get("adapter_evaluated"):
+        print(f"    VQA Fine-Tuned Accuracy: {vqa_res['vqa_finetuned_accuracy'] * 100:.1f}% ({vqa_res['vqa_gain']:+.1f}%)")
+        print(f"    Caption Fine-Tuned BLEU: {vqa_res['caption_finetuned_bleu']:.4f} ({vqa_res['caption_gain']:+.1f}%)")
+    else:
+        print(f"    Adapter skipped: {vqa_res.get('adapter_skip_reason')}")
 
-    # 3. CDVQA Change Analysis
-    print("--> 3. Evaluating Bi-Temporal Change Detection (CDVQA)...")
+    print("--> 3. Evaluating Bi-Temporal Change Detection...")
     cdvqa_res = evaluate_cdvqa_change(num_pairs=10)
-    print(f"    Mean Change Mask IoU:    {cdvqa_res['mean_iou']:.4f} (Target >= 0.80: {'PASS' if cdvqa_res['target_iou_met'] else 'FAIL'})")
+    print(f"    Mean Change Mask IoU: {cdvqa_res['mean_iou']:.4f} (Target >= 0.80: {'PASS' if cdvqa_res['target_iou_met'] else 'FAIL'})")
 
     total_time = round(time.perf_counter() - t0, 2)
     print("=" * 60)
@@ -192,6 +349,8 @@ def run_eval(output_path: str = "docs/eval_results.json") -> dict[str, Any]:
     results = {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "duration_seconds": total_time,
+        "vlm_backend": vqa_res["vlm_backend"],
+        "is_mock": vqa_res["is_mock"],
         "router_evaluation": router_res,
         "vqa_and_caption_evaluation": vqa_res,
         "change_detection_evaluation": cdvqa_res,
@@ -207,7 +366,19 @@ def run_eval(output_path: str = "docs/eval_results.json") -> dict[str, Any]:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="SatQuery Quick Eval")
+    parser = argparse.ArgumentParser(description="SatQuery Real Evaluation Suite")
     parser.add_argument("--output", type=str, default="docs/eval_results.json")
+    parser.add_argument("--dataset", type=str, default="data/bigearthnet_chat.jsonl")
+    parser.add_argument("--vqa-samples", type=int, default=20)
+    parser.add_argument("--caption-samples", type=int, default=10)
+    parser.add_argument("--adapter", type=str, default="models/lora_adapter")
+    parser.add_argument("--backend", type=str, default=None, choices=["auto", "ollama", "openai", "transformers", "mock"])
     args = parser.parse_args()
-    run_eval(output_path=args.output)
+    run_eval(
+        output_path=args.output,
+        dataset_path=args.dataset,
+        vqa_samples=args.vqa_samples,
+        caption_samples=args.caption_samples,
+        adapter_path=args.adapter,
+        backend=args.backend,
+    )

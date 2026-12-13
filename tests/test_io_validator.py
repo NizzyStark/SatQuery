@@ -395,3 +395,16 @@ def test_param_validation() -> None:
     # Test unknown tool
     val_unknown, msgs_unknown = validate_params("unknown_tool", {})
     assert "not defined in registry" in msgs_unknown[0]
+
+
+def test_resolve_optical_bands_consistency() -> None:
+    """Verify canonical band mapping across 3, 4, 5, 12-band and named GeoTIFFs."""
+    from satquery.io import resolve_optical_bands
+
+    assert resolve_optical_bands(3) == {"red": 0, "green": 1, "blue": 2}
+    assert resolve_optical_bands(4) == {"blue": 0, "green": 1, "red": 2, "nir": 3}
+    assert resolve_optical_bands(5) == {"blue": 0, "green": 1, "red": 2, "nir": 3, "swir": 4}
+    assert resolve_optical_bands(12) == {"blue": 1, "green": 2, "red": 3, "nir": 7, "swir": 10}
+    assert resolve_optical_bands(4, ("Red", "Green", "Blue", "NIR")) == {
+        "red": 0, "green": 1, "blue": 2, "nir": 3
+    }

@@ -22,6 +22,12 @@ ENV/
 .DS_Store
 Thumbs.db
 
-# Dataset files
+# Dataset files & generated artifacts
 data/images/
 data/*.jsonl
+
+# Large model exports & design archives
+models/merged*/
+*.gguf
+satquery_adapter.zip
+stitch_*.zip

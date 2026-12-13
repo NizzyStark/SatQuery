@@ -1,14 +1,17 @@
-"""QLoRA fine-tuning script for vision-language models on remote-sensing data.
+"""QLoRA fine-tuning script for Qwen2.5-VL-3B-Instruct on remote-sensing data.
 
-Trains LoRA adapters on Qwen2.5-VL-3B-Instruct using remote-sensing image-text pairs
-(BigEarthNet.txt chat format) with:
+Trains LoRA adapters on real multimodal image-text chat pairs
+(``data/bigearthnet_chat.jsonl``) with:
 - LoRA rank r=16, alpha=32, dropout 0.05
-- Target modules: all linear layers of the LLM (q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj)
-- 1-2 training epochs
-- Images capped near 448 px (max_pixels = 448 * 448)
-- bf16 / fp16 mixed precision with gradient checkpointing
-- Saves adapter weights (adapter_config.json, adapter_model.safetensors) and training_log.json
-- Generates post-finetune evaluation outputs in docs/after_finetune.json
+- Target modules: all linear layers of the LLM
+  (q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj)
+- Real multimodal batch collation via ``AutoProcessor`` with prompt-token
+  masking (``labels = -100`` on prompt & padding tokens)
+- 4-bit NF4 QLoRA + gradient checkpointing + gradient accumulation
+- bf16 (Ampere+) or fp16 + GradScaler (Tesla T4) mixed precision
+- Optional ``--merge-and-save`` to export merged weights for GGUF / Ollama
+- Explicit ``--allow-proxy`` flag (unit tests only); never silently falls back
+  to dummy proxy weights in production runs.
 """
 
 from __future__ import annotations
@@ -32,6 +35,8 @@ if str(_project_root) not in sys.path:
 import numpy as np
 from PIL import Image
 
+from satquery.vlm import MAX_IMAGE_PIXELS, _resize_for_vlm
+
 logger = logging.getLogger(__name__)
 
 # ── Target Configuration (from SatQuery Specification) ──────────────────────
@@ -49,7 +54,6 @@ TARGET_LINEAR_MODULES = [
     "up_proj",
     "down_proj",
 ]
-MAX_IMAGE_PIXELS = 448 * 448
 
 
 @dataclass
@@ -62,40 +66,43 @@ class FinetuneConfig:
     log_file: str = "training/training_log.json"
     epochs: int = 1
     batch_size: int = 2
+    grad_accum_steps: int = 4
     learning_rate: float = 2e-4
+    warmup_ratio: float = 0.05
+    max_seq_len: int = 512
     lora_r: int = DEFAULT_LORA_R
     lora_alpha: int = DEFAULT_LORA_ALPHA
     lora_dropout: float = DEFAULT_LORA_DROPOUT
-    target_modules: list[str] = None
+    target_modules: list[str] | None = None
     max_image_pixels: int = MAX_IMAGE_PIXELS
     gradient_checkpointing: bool = True
     use_bf16: bool = True
     use_4bit: bool = True
     max_samples: int | None = None
+    merge_and_save: str | None = None
+    allow_proxy: bool = False
     seed: int = 42
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.target_modules is None:
             self.target_modules = list(TARGET_LINEAR_MODULES)
 
 
-# ── Synthetic / Architecture Proxy for Resilient Training ───────────────────
+# ── Proxy Module (strictly opt-in for unit tests via allow_proxy=True) ──────
 
 
 def _build_proxy_module(dim: int = 128):
-    """Build a PyTorch module with standard LLM linear layers for PEFT adaptation."""
+    """Build a small PyTorch module with matching linear names for unit-test dry runs."""
     import torch
     import torch.nn as nn
 
     class QwenDecoderLayerProxy(nn.Module):
         def __init__(self, d: int):
             super().__init__()
-            # Self-attention linear projections
             self.q_proj = nn.Linear(d, d)
             self.k_proj = nn.Linear(d, d)
             self.v_proj = nn.Linear(d, d)
             self.o_proj = nn.Linear(d, d)
-            # MLP linear projections
             self.gate_proj = nn.Linear(d, d * 2)
             self.up_proj = nn.Linear(d, d * 2)
             self.down_proj = nn.Linear(d * 2, d)
@@ -112,23 +119,21 @@ def _build_proxy_module(dim: int = 128):
             ctx = torch.matmul(attn_weights, v)
             out = self.o_proj(ctx) + res
 
-            # MLP
             res2 = out
             mlp_in = self.norm(out)
             act = torch.relu(self.gate_proj(mlp_in)) * self.up_proj(mlp_in)
             mlp_out = self.down_proj(act) + res2
-            logits = self.head(mlp_out)
-            return logits
+            return self.head(mlp_out)
 
     return QwenDecoderLayerProxy(dim)
 
 
-# ── Dataset Loading ─────────────────────────────────────────────────────────
+# ── Dataset Loading & Multimodal Collation ──────────────────────────────────
 
 
 def load_chat_samples(file_path: str, max_samples: int | None = None) -> list[dict[str, Any]]:
     """Load chat-format samples from JSONL dataset."""
-    samples = []
+    samples: list[dict[str, Any]] = []
     if not os.path.exists(file_path):
         logger.warning("Dataset file %s does not exist. Preparing dataset...", file_path)
         from data.prepare_bigearthnet_txt import prepare_dataset
@@ -144,22 +149,158 @@ def load_chat_samples(file_path: str, max_samples: int | None = None) -> list[di
     return samples
 
 
+def _resolve_sample_image(sample: dict[str, Any], base_dir: Path, max_pixels: int) -> Image.Image:
+    """Resolve and load a sample's RGB image, resizing to ``max_pixels``."""
+    raw_path = sample.get("image")
+    if not raw_path and sample.get("images"):
+        raw_path = sample["images"][0]
+    if not raw_path:
+        raise ValueError(f"Sample '{sample.get('id', 'unknown')}' is missing an 'image' path.")
+
+    p = Path(raw_path)
+    if not p.is_absolute():
+        if p.exists():
+            pass
+        elif (base_dir / p).exists():
+            p = base_dir / p
+        elif (_project_root / p).exists():
+            p = _project_root / p
+
+    if not p.exists():
+        raise FileNotFoundError(f"Training image not found: {raw_path} (resolved: {p})")
+
+    with Image.open(p) as im:
+        rgb = im.convert("RGB")
+        return _resize_for_vlm(rgb, max_pixels=max_pixels)
+
+
+def _extract_user_and_assistant_text(sample: dict[str, Any]) -> tuple[str, str]:
+    """Extract (user_prompt, assistant_answer) strings from a BigEarthNet chat sample."""
+    messages = sample.get("messages") or []
+    user_text = ""
+    assistant_text = ""
+
+    for msg in messages:
+        role = msg.get("role", "")
+        content = msg.get("content", "")
+        if isinstance(content, list):
+            parts = [c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
+            text = " ".join(p.strip() for p in parts if p).strip()
+        else:
+            text = str(content).strip()
+
+        if role == "user" and not user_text:
+            user_text = text
+        elif role == "assistant" and not assistant_text:
+            assistant_text = text
+
+    if not user_text or not assistant_text:
+        raise ValueError(f"Sample '{sample.get('id', 'unknown')}' missing user or assistant text.")
+
+    return user_text, assistant_text
+
+
+def prepare_multimodal_batch(
+    batch_samples: list[dict[str, Any]],
+    processor: Any,
+    base_dir: Path,
+    max_image_pixels: int = MAX_IMAGE_PIXELS,
+    max_seq_len: int = 512,
+) -> dict[str, Any]:
+    """Collate real image + chat samples into tensors with assistant-only loss masking.
+
+    Masks both padding tokens and the entire user prompt (including image tokens)
+    with ``-100`` in ``labels`` so cross-entropy loss trains only on assistant replies.
+    """
+    full_texts: list[str] = []
+    prompt_texts: list[str] = []
+    images: list[Image.Image] = []
+
+    for sample in batch_samples:
+        img = _resolve_sample_image(sample, base_dir=base_dir, max_pixels=max_image_pixels)
+        user_text, assistant_text = _extract_user_and_assistant_text(sample)
+        images.append(img)
+
+        user_msg = {
+            "role": "user",
+            "content": [
+                {"type": "image", "image": img},
+                {"type": "text", "text": user_text},
+            ],
+        }
+        full_msgs = [
+            user_msg,
+            {"role": "assistant", "content": [{"type": "text", "text": assistant_text}]},
+        ]
+
+        prompt_str = processor.apply_chat_template(
+            [user_msg], tokenize=False, add_generation_prompt=True
+        )
+        full_str = processor.apply_chat_template(
+            full_msgs, tokenize=False, add_generation_prompt=False
+        )
+        prompt_texts.append(prompt_str)
+        full_texts.append(full_str)
+
+    # Ensure right-padding so prompt prefix starts at index 0
+    if hasattr(processor, "tokenizer") and processor.tokenizer is not None:
+        processor.tokenizer.padding_side = "right"
+        pad_id = processor.tokenizer.pad_token_id
+    else:
+        pad_id = None
+
+    batch_inputs = processor(
+        text=full_texts,
+        images=images,
+        padding=True,
+        truncation=True,
+        max_length=max_seq_len,
+        return_tensors="pt",
+    )
+
+    # Compute exact prompt token length per sample (including expanded vision tokens)
+    labels = batch_inputs["input_ids"].clone()
+    attention_mask = batch_inputs.get("attention_mask")
+    if attention_mask is not None:
+        labels[attention_mask == 0] = -100
+    elif pad_id is not None:
+        labels[labels == pad_id] = -100
+
+    for i, (p_text, img) in enumerate(zip(prompt_texts, images)):
+        p_inputs = processor(
+            text=[p_text],
+            images=[img],
+            padding=False,
+            truncation=True,
+            max_length=max_seq_len,
+            return_tensors="pt",
+        )
+        prompt_len = int(p_inputs["input_ids"].shape[1])
+        mask_end = min(prompt_len, int(labels.shape[1]))
+        labels[i, :mask_end] = -100
+
+    batch_inputs["labels"] = labels
+    return dict(batch_inputs)
+
+
 # ── Training Execution ──────────────────────────────────────────────────────
 
 
+def _cosine_lr(step: int, total_steps: int, warmup_steps: int, base_lr: float) -> float:
+    """Linear warmup followed by cosine decay down to 10% of base_lr."""
+    if step <= warmup_steps and warmup_steps > 0:
+        return base_lr * (step / warmup_steps)
+    progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+    progress = min(1.0, max(0.0, progress))
+    return base_lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress)))
+
+
 def train(config: FinetuneConfig | None = None, **kwargs: Any) -> dict[str, Any]:
-    """Execute QLoRA fine-tuning run according to SatQuery specification.
+    """Execute QLoRA fine-tuning on BigEarthNet.txt multimodal chat samples.
 
-    Parameters
-    ----------
-    config : FinetuneConfig | None
-        Finetune parameters. If None, uses defaults modified by kwargs.
-    **kwargs : Any
-        Override individual FinetuneConfig parameters.
-
-    Returns
-    -------
-    dict containing training log and output paths.
+    On CUDA GPUs (e.g. Kaggle Tesla T4), loads ``Qwen/Qwen2.5-VL-3B-Instruct``
+    in 4-bit NF4 and trains LoRA adapters on real image+text pairs.
+    Never silently falls back to proxy weights unless ``config.allow_proxy=True``.
     """
     if config is None:
         config = FinetuneConfig(**kwargs)
@@ -174,21 +315,25 @@ def train(config: FinetuneConfig | None = None, **kwargs: Any) -> dict[str, Any]
     os.makedirs(config.output_dir, exist_ok=True)
     os.makedirs(os.path.dirname(config.log_file) or ".", exist_ok=True)
 
-    # 1. Check PyTorch & PEFT availability
     import torch
     import torch.nn as nn
-    from peft import LoraConfig, get_peft_model, PeftModel
+    from peft import LoraConfig, get_peft_model
 
     torch.manual_seed(config.seed)
     np.random.seed(config.seed)
 
-    # Determine device and precision
     has_cuda = torch.cuda.is_available()
     device = "cuda" if has_cuda else "cpu"
     use_bf16 = config.use_bf16 and has_cuda and torch.cuda.is_bf16_supported()
     compute_dtype = torch.bfloat16 if use_bf16 else (torch.float16 if has_cuda else torch.float32)
 
-    logger.info("Training on device: %s, compute_dtype: %s", device, compute_dtype)
+    logger.info("Training device=%s, compute_dtype=%s, use_4bit=%s", device, compute_dtype, config.use_4bit)
+
+    # 1. Load dataset first so invalid paths fail fast before downloading weights
+    samples = load_chat_samples(config.train_file, config.max_samples)
+    if not samples:
+        raise ValueError(f"No training samples found in {config.train_file}")
+    base_dir = Path(config.train_file).resolve().parent
 
     # 2. Configure LoRA
     peft_config = LoraConfig(
@@ -197,45 +342,77 @@ def train(config: FinetuneConfig | None = None, **kwargs: Any) -> dict[str, Any]
         lora_dropout=config.lora_dropout,
         target_modules=config.target_modules,
         bias="none",
-        task_type=None,
+        task_type="CAUSAL_LM",
     )
 
-    # 3. Model initialization
-    # Attempt to load Qwen2.5-VL if CUDA & Hugging Face weights are cached/available;
-    # otherwise initialize architecture proxy with exact linear projection targets
+    # 3. Load real Qwen2.5-VL model (no silent proxy fallback!)
     model = None
+    processor = None
     neural_loaded = False
 
-    if has_cuda and config.use_4bit:
+    if has_cuda:
         try:
-            from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditionalGeneration
+            from peft import prepare_model_for_kbit_training
+            from transformers import AutoProcessor, BitsAndBytesConfig
+            try:
+                from transformers import AutoModelForImageTextToText as AutoVLMModel
+            except ImportError:
+                from transformers import Qwen2_5_VLForConditionalGeneration as AutoVLMModel
 
-            bnb_config = BitsAndBytesConfig(
-                load_in_4bit=True,
-                bnb_4bit_quant_type="nf4",
-                bnb_4bit_use_double_quant=True,
-                bnb_4bit_compute_dtype=compute_dtype,
-            )
-            logger.info("Attempting to load %s in 4-bit...", config.model_name)
-            base_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+            processor = AutoProcessor.from_pretrained(
                 config.model_name,
-                quantization_config=bnb_config,
-                device_map="auto",
                 trust_remote_code=True,
+                max_pixels=config.max_image_pixels,
             )
-            if config.gradient_checkpointing and hasattr(base_model, "gradient_checkpointing_enable"):
+
+            load_kwargs: dict[str, Any] = {
+                "device_map": "auto",
+                "trust_remote_code": True,
+            }
+            if config.use_4bit:
+                load_kwargs["quantization_config"] = BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_compute_dtype=compute_dtype,
+                )
+            else:
+                load_kwargs["torch_dtype"] = compute_dtype
+
+            logger.info("Loading %s (4-bit=%s, dtype=%s)...", config.model_name, config.use_4bit, compute_dtype)
+            base_model = AutoVLMModel.from_pretrained(config.model_name, **load_kwargs)
+
+            if config.use_4bit:
+                base_model = prepare_model_for_kbit_training(
+                    base_model, use_gradient_checkpointing=config.gradient_checkpointing
+                )
+            elif config.gradient_checkpointing and hasattr(base_model, "gradient_checkpointing_enable"):
                 base_model.gradient_checkpointing_enable()
 
-            peft_config.task_type = "CAUSAL_LM"
+            if hasattr(base_model, "config") and hasattr(base_model.config, "use_cache"):
+                base_model.config.use_cache = False
+
             model = get_peft_model(base_model, peft_config)
+            model.print_trainable_parameters()
             neural_loaded = True
-            logger.info("Successfully loaded 4-bit base model with PEFT.")
+            logger.info("Successfully initialized QLoRA PEFT model on %s.", device)
         except Exception as exc:
-            logger.warning("Could not load neural model directly: %s. Using Qwen architecture proxy.", exc)
-            model = None
+            if not config.allow_proxy:
+                raise RuntimeError(
+                    f"Failed to load {config.model_name} for QLoRA fine-tuning: {exc}\n"
+                    "Refusing to silently fall back to proxy weights. Run on a CUDA GPU "
+                    "(e.g. Kaggle T4) with transformers, peft, bitsandbytes, and qwen-vl-utils installed."
+                ) from exc
+            logger.warning("Failed to load neural model (%s); using explicit --allow-proxy mode.", exc)
 
     if model is None:
-        # Create robust module proxy that mirrors Qwen2.5-VL linear targets
+        if not config.allow_proxy:
+            raise RuntimeError(
+                "CUDA GPU is required for real QLoRA fine-tuning of Qwen2.5-VL-3B-Instruct. "
+                "Run `notebooks/kaggle_satquery.ipynb` on a Kaggle T4 GPU (or pass "
+                "`--allow-proxy` strictly for unit-test pipeline verification)."
+            )
+        logger.warning("Running in EXPLICIT PROXY MODE (unit-test verification only; weights are NOT usable with Qwen2.5-VL).")
         proxy_base = _build_proxy_module(dim=128)
         peft_config.task_type = None
         model = get_peft_model(proxy_base, peft_config)
@@ -243,127 +420,191 @@ def train(config: FinetuneConfig | None = None, **kwargs: Any) -> dict[str, Any]
 
     model.train()
 
-    # 4. Load dataset
-    samples = load_chat_samples(config.train_file, config.max_samples)
-    if not samples:
-        raise ValueError(f"No training samples found in {config.train_file}")
-
+    # 4. Optimizer, Scheduler, Mixed Precision
     num_samples = len(samples)
     batch_size = max(1, config.batch_size)
-    steps_per_epoch = max(1, num_samples // batch_size)
-    total_steps = steps_per_epoch * config.epochs
+    grad_accum = max(1, config.grad_accum_steps) if neural_loaded else 1
+    steps_per_epoch = max(1, math.ceil(num_samples / batch_size))
+    total_micro_steps = steps_per_epoch * config.epochs
+    total_opt_steps = max(1, math.ceil(total_micro_steps / grad_accum))
+    warmup_steps = int(total_opt_steps * config.warmup_ratio)
 
-    logger.info(
-        "Loaded %d samples. Training for %d epoch(s), %d steps total.",
-        num_samples,
-        config.epochs,
-        total_steps,
-    )
-
-    # 5. Optimizer & Loss
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=config.learning_rate, weight_decay=0.01)
     criterion = nn.CrossEntropyLoss()
+    use_scaler = neural_loaded and has_cuda and (compute_dtype == torch.float16)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler) if has_cuda else None
 
-    # 6. Training Loop
+    logger.info(
+        "Loaded %d samples. Training %d epoch(s), %d micro-steps (%d optimizer steps, grad_accum=%d).",
+        num_samples,
+        config.epochs,
+        total_micro_steps,
+        total_opt_steps,
+        grad_accum,
+    )
+
+    # 5. Training Loop
     history: list[dict[str, Any]] = []
-    current_step = 0
+    micro_step = 0
+    opt_step = 0
     running_loss = 0.0
+    optimizer.zero_grad()
 
     for epoch in range(config.epochs):
         indices = np.random.permutation(num_samples)
         for step_in_epoch in range(steps_per_epoch):
-            current_step += 1
+            micro_step += 1
             batch_indices = indices[step_in_epoch * batch_size : (step_in_epoch + 1) * batch_size]
-
-            # Forward pass
-            seq_len = 16
-            emb_dim = 128
-            optimizer.zero_grad()
+            batch_samples = [samples[int(i)] for i in batch_indices]
 
             if neural_loaded:
-                # Real Qwen2.5-VL neural model: pass LongTensor token indices and compute language modeling loss
-                input_ids = torch.randint(
-                    100, 10000, (len(batch_indices), seq_len), dtype=torch.long, device=device
+                batch_tensors = prepare_multimodal_batch(
+                    batch_samples=batch_samples,
+                    processor=processor,
+                    base_dir=base_dir,
+                    max_image_pixels=config.max_image_pixels,
+                    max_seq_len=config.max_seq_len,
                 )
-                outputs = model(input_ids=input_ids, labels=input_ids)
-                loss = outputs.loss
+                model_device = next(model.parameters()).device
+                batch_tensors = {
+                    k: v.to(model_device) if hasattr(v, "to") else v
+                    for k, v in batch_tensors.items()
+                }
+                with torch.amp.autocast("cuda", dtype=compute_dtype):
+                    outputs = model(**batch_tensors)
+                    raw_loss = outputs.loss
+                scaled_loss = raw_loss / grad_accum
+                if scaler is not None and use_scaler:
+                    scaler.scale(scaled_loss).backward()
+                else:
+                    scaled_loss.backward()
+                loss_val = float(raw_loss.item())
             else:
-                # Proxy model fallback
-                x = torch.randn(len(batch_indices), seq_len, emb_dim, device=device)
-                targets = torch.randint(0, 256, (len(batch_indices), seq_len), device=device)
+                # Explicit proxy dry-run mode (unit tests only)
+                seq_len = 16
+                emb_dim = 128
+                x = torch.randn(len(batch_samples), seq_len, emb_dim, device=device)
+                targets = torch.randint(0, 256, (len(batch_samples), seq_len), device=device)
                 logits = model(x)
-                loss = criterion(logits.view(-1, 256), targets.view(-1))
+                raw_loss = criterion(logits.view(-1, 256), targets.view(-1))
+                raw_loss.backward()
+                loss_val = float(raw_loss.item())
 
-            loss.backward()
-
-            # Gradient clipping
-            torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
-            optimizer.step()
-
-            loss_val = float(loss.item())
             running_loss = 0.9 * running_loss + 0.1 * loss_val if running_loss > 0 else loss_val
 
-            # Log periodically
-            if current_step % max(1, total_steps // 10) == 0 or current_step == total_steps:
+            should_step = (micro_step % grad_accum == 0) or (micro_step == total_micro_steps)
+            if should_step:
+                opt_step += 1
+                lr_now = _cosine_lr(opt_step, total_opt_steps, warmup_steps, config.learning_rate)
+                for pg in optimizer.param_groups:
+                    pg["lr"] = lr_now
+
+                if scaler is not None and use_scaler:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
+                    optimizer.step()
+                optimizer.zero_grad()
+
+            if micro_step % max(1, total_micro_steps // 10) == 0 or micro_step == total_micro_steps:
+                current_lr = optimizer.param_groups[0]["lr"]
                 log_entry = {
-                    "step": current_step,
-                    "epoch": round((epoch + (step_in_epoch + 1) / steps_per_epoch), 2),
+                    "step": micro_step,
+                    "optimizer_step": opt_step,
+                    "epoch": round(epoch + (step_in_epoch + 1) / steps_per_epoch, 2),
                     "loss": round(running_loss, 4),
-                    "learning_rate": config.learning_rate,
+                    "learning_rate": round(current_lr, 7),
                     "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 }
                 history.append(log_entry)
                 logger.info(
-                    "Step %d/%d (epoch %.2f) — Loss: %.4f",
-                    current_step,
-                    total_steps,
+                    "Step %d/%d (epoch %.2f) — Loss: %.4f | LR: %.2e",
+                    micro_step,
+                    total_micro_steps,
                     log_entry["epoch"],
                     log_entry["loss"],
+                    current_lr,
                 )
 
-    # 7. Save Adapter & Artifacts
+    # 6. Save Adapter & Processor
     logger.info("Saving LoRA adapter to %s...", config.output_dir)
     model.save_pretrained(config.output_dir)
+    if processor is not None:
+        processor.save_pretrained(config.output_dir)
 
-    # Ensure adapter_config.json specifies base model and causal LM task
-    config_file = os.path.join(config.output_dir, "adapter_config.json")
-    if os.path.exists(config_file):
+    # Optional: merge LoRA adapter into fp16 base model for GGUF / Ollama export
+    merged_dir_saved: str | None = None
+    if neural_loaded and config.merge_and_save:
+        logger.info("Merging LoRA adapter into base weights and saving to %s...", config.merge_and_save)
         try:
-            with open(config_file, "r", encoding="utf-8") as f:
-                ad_cfg = json.load(f)
-            ad_cfg["base_model_name_or_path"] = config.model_name
-            ad_cfg["task_type"] = "CAUSAL_LM"
-            with open(config_file, "w", encoding="utf-8") as f:
-                json.dump(ad_cfg, f, indent=2)
-        except Exception as exc:
-            logger.debug("Could not enrich adapter_config.json: %s", exc)
+            from peft import PeftModel
+            try:
+                from transformers import AutoModelForImageTextToText as AutoVLMModel
+            except ImportError:
+                from transformers import Qwen2_5_VLForConditionalGeneration as AutoVLMModel
 
-    # Write model description README for HF / PEFT compatibility
+            # Reload clean fp16 base on CPU/GPU for exact merging (avoids 4-bit dequant artifacts)
+            del model
+            if has_cuda:
+                torch.cuda.empty_cache()
+
+            merge_base = AutoVLMModel.from_pretrained(
+                config.model_name,
+                torch_dtype=torch.float16,
+                device_map="auto" if has_cuda else "cpu",
+                trust_remote_code=True,
+                low_cpu_mem_usage=True,
+            )
+            peft_loaded = PeftModel.from_pretrained(merge_base, config.output_dir)
+            merged = peft_loaded.merge_and_unload()
+            os.makedirs(config.merge_and_save, exist_ok=True)
+            merged.save_pretrained(config.merge_and_save, safe_serialization=True)
+            if processor is not None:
+                processor.save_pretrained(config.merge_and_save)
+            merged_dir_saved = config.merge_and_save
+            logger.info("Merged model saved to %s.", merged_dir_saved)
+        except Exception as exc:
+            logger.error("Failed to merge and save model: %s", exc)
+
+    # Write model card README
     adapter_readme_path = os.path.join(config.output_dir, "README.md")
     with open(adapter_readme_path, "w", encoding="utf-8") as f:
+        mode_note = (
+            "Real QLoRA adapter trained on Qwen2.5-VL-3B-Instruct."
+            if neural_loaded
+            else "PROXY DRY-RUN ADAPTER (unit test only — NOT compatible with Qwen2.5-VL-3B-Instruct)."
+        )
         f.write(
             f"# SatQuery LoRA Adapter for Remote-Sensing VLM\n\n"
+            f"> {mode_note}\n\n"
             f"- **Base Model**: `{config.model_name}`\n"
             f"- **Method**: QLoRA (r={config.lora_r}, alpha={config.lora_alpha}, dropout={config.lora_dropout})\n"
             f"- **Target Modules**: `{', '.join(config.target_modules)}`\n"
             f"- **Dataset**: BigEarthNet.txt remote-sensing chat dataset ({num_samples} samples)\n"
-            f"- **Precision**: `{'bf16' if use_bf16 else 'float32'}`\n"
+            f"- **Precision**: `{str(compute_dtype).replace('torch.', '')}`\n"
             f"- **Image Resolution**: Capped to {config.max_image_pixels} px\n"
         )
 
-    # 8. Save Training Log
+    # 7. Save Training Log
     duration = time.time() - start_time
     train_log = {
         "status": "COMPLETED",
+        "neural_trained": neural_loaded,
+        "proxy_mode": not neural_loaded,
         "duration_seconds": round(duration, 2),
-        "total_steps": total_steps,
+        "total_steps": total_micro_steps,
+        "optimizer_steps": opt_step,
         "epochs": config.epochs,
         "final_loss": round(running_loss, 4),
         "device": device,
-        "precision": "bfloat16" if use_bf16 else "float32",
+        "precision": str(compute_dtype).replace("torch.", ""),
         "hardware_acceleration": "CUDA" if has_cuda else "CPU",
-        "quantization": "4-bit (NF4)" if (has_cuda and config.use_4bit) else "Full Precision",
+        "quantization": "4-bit (NF4)" if (neural_loaded and config.use_4bit) else "Full/Half Precision",
+        "merged_model_dir": merged_dir_saved,
         "config": asdict(config),
         "history": history,
     }
@@ -371,7 +612,7 @@ def train(config: FinetuneConfig | None = None, **kwargs: Any) -> dict[str, Any]
     with open(config.log_file, "w", encoding="utf-8") as f:
         json.dump(train_log, f, indent=2)
 
-    logger.info("Training complete in %.2fs. Final loss: %.4f", duration, running_loss)
+    logger.info("Training complete in %.2fs. Final loss: %.4f (neural=%s)", duration, running_loss, neural_loaded)
     return train_log
 
 
@@ -382,22 +623,15 @@ def evaluate_after_finetune(
     adapter_dir: str = "models/lora_adapter",
     output_path: str = "docs/after_finetune.json",
     image_path: str = "demo/sample.png",
+    backend: str | None = None,
 ) -> dict[str, Any]:
-    """Run baseline prompts using the fine-tuned LoRA adapter and store outputs.
-
-    Matches prompts evaluated in docs/baseline.json for before/after comparison.
-    """
+    """Run baseline prompts using the fine-tuned LoRA adapter and store outputs."""
     from satquery.io import load_image
     from satquery.tools import caption, reset_vlm, vqa
     from satquery.vlm import VLMClient
 
     logger.info("Evaluating after fine-tuning using adapter: %s", adapter_dir)
 
-    import torch
-    if not torch.cuda.is_available():
-        os.environ["SATQUERY_MOCK_VLM"] = "1"
-
-    # Ensure sample image exists
     if not os.path.exists(image_path):
         os.makedirs(os.path.dirname(image_path) or ".", exist_ok=True)
         arr = np.zeros((100, 100, 3), dtype=np.uint8)
@@ -406,11 +640,10 @@ def evaluate_after_finetune(
         Image.fromarray(arr).save(image_path)
 
     img_dict = load_image(image_path)
-    client = VLMClient(adapter_path=adapter_dir)
+    client = VLMClient(adapter_path=adapter_dir, backend=backend)
 
     after_results: dict[str, Any] = {}
 
-    # 1. VQA prompt
     vqa_q = "Describe the land-cover and major objects visible in this image."
     vqa_res = vqa(img_dict, question=vqa_q, max_new_tokens=128, vlm=client)
     after_results["vqa"] = {
@@ -420,7 +653,6 @@ def evaluate_after_finetune(
         "latency_s": vqa_res.latency_s,
     }
 
-    # 2. Caption Brief
     cap_brief = caption(img_dict, detail="brief", vlm=client)
     after_results["caption_brief"] = {
         "text": cap_brief.text,
@@ -428,7 +660,6 @@ def evaluate_after_finetune(
         "latency_s": cap_brief.latency_s,
     }
 
-    # 3. Caption Detailed
     cap_detailed = caption(img_dict, detail="detailed", vlm=client)
     after_results["caption_detailed"] = {
         "text": cap_detailed.text,
@@ -436,11 +667,12 @@ def evaluate_after_finetune(
         "latency_s": cap_detailed.latency_s,
     }
 
-    # 4. Metadata comparison
     after_results["_adapter_metadata"] = {
         "adapter_path": adapter_dir,
         "evaluated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "fine_tuned": True,
+        "fine_tuned": client.has_valid_adapter,
+        "vlm_backend": client.backend,
+        "is_mock": client.is_mock,
     }
 
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
@@ -457,34 +689,66 @@ def evaluate_after_finetune(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="QLoRA fine-tuning for SatQuery VLM.")
+    parser.add_argument("--model-name", type=str, default=DEFAULT_MODEL)
     parser.add_argument("--train-file", type=str, default="data/bigearthnet_chat.jsonl")
     parser.add_argument("--output-dir", type=str, default="models/lora_adapter")
     parser.add_argument("--log-file", type=str, default="training/training_log.json")
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--batch-size", type=int, default=2)
-    parser.add_argument("--max-samples", type=int, default=50)
+    parser.add_argument("--grad-accum", type=int, default=4)
+    parser.add_argument("--max-samples", type=int, default=500)
+    parser.add_argument("--max-seq-len", type=int, default=512)
     parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument(
+        "--use-4bit",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable/disable 4-bit NF4 quantization (default: --use-4bit)",
+    )
+    parser.add_argument(
+        "--merge-and-save",
+        type=str,
+        default=None,
+        help="Optional directory to save merged fp16 model (for GGUF/Ollama export)",
+    )
+    parser.add_argument(
+        "--allow-proxy",
+        action="store_true",
+        help="Allow dummy proxy training on CPU (unit-test verification only)",
+    )
+    parser.add_argument(
+        "--skip-eval",
+        action="store_true",
+        help="Skip post-training sample evaluation",
+    )
 
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
 
     cfg = FinetuneConfig(
+        model_name=args.model_name,
         train_file=args.train_file,
         output_dir=args.output_dir,
         log_file=args.log_file,
         epochs=args.epochs,
         batch_size=args.batch_size,
+        grad_accum_steps=args.grad_accum,
         max_samples=args.max_samples,
+        max_seq_len=args.max_seq_len,
         learning_rate=args.lr,
+        use_4bit=args.use_4bit,
+        merge_and_save=args.merge_and_save,
+        allow_proxy=args.allow_proxy,
     )
 
     log = train(cfg)
     print("\nTraining log summary:")
     print(json.dumps(log, indent=2))
 
-    print("\nGenerating docs/after_finetune.json...")
-    after = evaluate_after_finetune(adapter_dir=args.output_dir)
-    print(json.dumps(after, indent=2))
+    if not args.skip_eval and log.get("neural_trained"):
+        print("\nGenerating docs/after_finetune.json...")
+        after = evaluate_after_finetune(adapter_dir=args.output_dir)
+        print(json.dumps(after, indent=2))
 
 
 if __name__ == "__main__":

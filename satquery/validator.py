@@ -280,9 +280,12 @@ def validate_params(
                 else:
                     validated[param_name] = choices[0]
 
-    # Preserve any extra user params not in schema, noting them
+    # Warn on unexpected user params not defined in the registry schema
     for k, v in user_params.items():
         if k not in validated and k not in param_rules:
+            messages.append(
+                f"Warning: Unknown parameter '{k}' for tool '{tool_name}' is not defined in registry."
+            )
             validated[k] = v
 
     return ParamValidationResult(params=validated, messages=messages)

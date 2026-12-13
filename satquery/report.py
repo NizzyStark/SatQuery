@@ -81,7 +81,21 @@ def generate_html_report(trace: dict[str, Any], output_path: str | Path | None =
         name = html.escape(str(inp.get("name", "Unknown")))
         mod = html.escape(str(inp.get("modality", "unknown")))
         size = inp.get("size", "N/A")
-        inputs_html += f"<li><strong>{name}</strong> — Modality: <code>{mod}</code> | Size: <code>{size}</code></li>"
+        date_str = inp.get("date")
+        date_part = f" | Date: <code>{html.escape(str(date_str))}</code>" if date_str else ""
+        inputs_html += f"<li><strong>{name}</strong> — Modality: <code>{mod}</code> | Size: <code>{size}</code>{date_part}</li>"
+
+    is_mock = bool(outputs.get("mock") or stats.get("vlm_mock"))
+    vlm_backend = outputs.get("vlm_backend") or stats.get("vlm_backend") or "unknown"
+    mock_banner_html = ""
+    if is_mock:
+        mock_banner_html = (
+            '<div style="background:#fef3c7;border:1px solid #f59e0b;color:#92400e;'
+            'padding:0.75rem 1rem;border-radius:8px;margin-bottom:1.25rem;font-size:0.9rem;">'
+            '<strong>Simulated Output (Mock VLM):</strong> This report was generated in explicit '
+            'mock mode (<code>SATQUERY_MOCK_VLM=1</code>). Text answers are simulated placeholders.'
+            '</div>'
+        )
 
     # Format validation messages
     val_badge = '<span class="badge badge-success">Passed</span>' if val_passed else '<span class="badge badge-danger">Failed</span>'
@@ -232,9 +246,12 @@ def generate_html_report(trace: dict[str, Any], output_path: str | Path | None =
         <div class="meta-bar">
             <span><strong>Task:</strong> <code>{task}</code></span>
             <span><strong>Validation:</strong> {val_badge}</span>
+            <span><strong>VLM Backend:</strong> <code>{html.escape(str(vlm_backend))}</code></span>
             <span><strong>Total Latency:</strong> {latency}s</span>
         </div>
     </header>
+
+    {mock_banner_html}
 
     <div class="card">
         <h3>User Query</h3>

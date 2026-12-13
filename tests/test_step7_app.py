@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 from PIL import Image
 
-from app import analyze_query, check_compatibility
+from app import analyze_query, check_compatibility, reset_agent
 
 
 def _create_sample_png(path: Path, color=(100, 150, 200)) -> str:
@@ -47,7 +47,8 @@ def test_check_compatibility_bitemporal_pair(tmp_path: Path):
 
 @patch("app.SatQueryAgent")
 def test_analyze_query_pipeline(mock_agent_cls, tmp_path: Path):
-    """Test analyze_query execution and return signature."""
+    """Test analyze_query execution, date forwarding, and return signature."""
+    reset_agent()
     img1 = _create_sample_png(tmp_path / "img.png")
     overlay = _create_sample_png(tmp_path / "overlay.png", color=(255, 0, 0))
 
@@ -57,15 +58,21 @@ def test_analyze_query_pipeline(mock_agent_cls, tmp_path: Path):
         "text": "A forested area with a river.",
         "overlay": overlay,
         "confidence": 0.91,
-        "stats": {"token_count": 8},
+        "stats": {"token_count": 8, "vlm_backend": "ollama", "vlm_mock": False},
         "trace": {
             "query": "Describe scene",
             "task": "caption",
             "latency_s": 0.45,
             "validation": {"passed": True, "messages": []},
             "steps": [],
-            "outputs": {"text": "A forested area with a river.", "overlay": overlay, "confidence": 0.91},
-            "stats": {"token_count": 8},
+            "outputs": {
+                "text": "A forested area with a river.",
+                "overlay": overlay,
+                "confidence": 0.91,
+                "vlm_backend": "ollama",
+                "mock": False,
+            },
+            "stats": {"token_count": 8, "vlm_backend": "ollama", "vlm_mock": False},
         },
     }
     mock_agent_cls.return_value = mock_agent
@@ -75,12 +82,17 @@ def test_analyze_query_pipeline(mock_agent_cls, tmp_path: Path):
         file1=img1,
         file2=None,
         mode="single",
+        date1="2024-05-01",
     )
 
     assert "forested area" in text
     assert conf == 0.91
     assert out_overlay is not None
+    assert "ollama" in summary
     assert report_html is not None
     assert Path(report_html).exists()
     assert trace_json is not None
     assert Path(trace_json).exists()
+    # Verify date1 was forwarded to agent.run
+    assert mock_agent.run.call_args.kwargs.get("dates") == ["2024-05-01"]
+    reset_agent()

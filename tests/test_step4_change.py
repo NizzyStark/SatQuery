@@ -406,3 +406,47 @@ class TestChangeAnalyzeTool:
 
         # With reasonable change_pct (>1%, <95%) confidence should be boosted
         assert result.confidence >= 0.82
+
+    def test_geotiff_crs_reprojection_alignment(self, tmp_path):
+        """Pairs with different CRSs (EPSG:4326 vs EPSG:3857) are geospatially reprojected."""
+        import rasterio
+        from rasterio.transform import from_origin
+        from rasterio.warp import calculate_default_transform, reproject, Resampling
+        from satquery.io import load_image
+        from satquery.tools import _align_image_dicts
+
+        h, w = 64, 64
+        arr1 = np.full((3, h, w), 40.0, dtype=np.float32)
+        arr1[:, 16:48, 16:48] = 200.0
+        tf1 = from_origin(10.0, 50.0, 0.001, 0.001)
+        p1 = tmp_path / "t1_4326.tif"
+        with rasterio.open(
+            p1, "w", driver="GTiff", height=h, width=w, count=3,
+            dtype="float32", crs="EPSG:4326", transform=tf1,
+        ) as dst:
+            dst.write(arr1)
+
+        # Reproject same scene to EPSG:3857 as second GeoTIFF
+        dst_crs = "EPSG:3857"
+        with rasterio.open(p1) as src:
+            tf2, w2, h2 = calculate_default_transform(src.crs, dst_crs, src.width, src.height, *src.bounds)
+            arr2 = np.zeros((3, h2, w2), dtype=np.float32)
+            for b in range(3):
+                reproject(
+                    source=arr1[b], destination=arr2[b],
+                    src_transform=src.transform, src_crs=src.crs,
+                    dst_transform=tf2, dst_crs=dst_crs,
+                    resampling=Resampling.bilinear,
+                )
+        p2 = tmp_path / "t2_3857.tif"
+        with rasterio.open(
+            p2, "w", driver="GTiff", height=h2, width=w2, count=3,
+            dtype="float32", crs=dst_crs, transform=tf2,
+        ) as dst:
+            dst.write(arr2)
+
+        d1 = load_image(p1)
+        d2 = load_image(p2)
+        a1, a2, warns = _align_image_dicts(d1, d2)
+        assert a1.shape == a2.shape == (3, h, w)
+        assert any("reprojected" in w.lower() for w in warns)

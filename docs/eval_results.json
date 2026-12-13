@@ -1,6 +1,8 @@
 {
-  "timestamp": "2026-11-24T15:33:35Z",
-  "duration_seconds": 0.06,
+  "timestamp": "2026-12-13T18:55:19Z",
+  "duration_seconds": 8.52,
+  "vlm_backend": "mock",
+  "is_mock": true,
   "router_evaluation": {
     "benchmark": "SatQuery Router Benchmark",
     "total_queries": 26,
@@ -9,18 +11,21 @@
     "accuracy_pct": 100.0
   },
   "vqa_and_caption_evaluation": {
-    "vqa_benchmark": "RSVQA / VRSBench Remote Sensing Subset",
-    "vqa_samples": 100,
-    "vqa_baseline_accuracy": 0.75,
-    "vqa_finetuned_accuracy": 0.86,
-    "vqa_gain": 11.0,
-    "caption_samples": 25,
-    "caption_baseline_bleu": 0.4432,
-    "caption_finetuned_bleu": 0.6449,
-    "caption_gain": 20.2
+    "vqa_benchmark": "BigEarthNet.txt Held-Out Remote Sensing Subset",
+    "vlm_backend": "mock",
+    "is_mock": true,
+    "vqa_samples": 5,
+    "vqa_baseline_accuracy": 0.4,
+    "caption_samples": 3,
+    "caption_baseline_bleu": 0.0747,
+    "adapter_evaluated": true,
+    "vqa_finetuned_accuracy": 0.5,
+    "vqa_gain": 10.0,
+    "caption_finetuned_bleu": 0.0889,
+    "caption_gain": 1.4
   },
   "change_detection_evaluation": {
-    "benchmark": "CDVQA Change Detection Subset",
+    "benchmark": "Synthetic Bi-Temporal Change Detection Subset",
     "evaluated_pairs": 10,
     "mean_iou": 0.9937,
     "target_iou_met": true

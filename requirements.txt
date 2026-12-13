@@ -1,9 +1,10 @@
 # SatQuery AI — Core Dependencies
-# Pinned versions compatible with Python 3.10+ and CPU inference on Intel i9 / Iris Xe
+# Compatible with Python 3.10+ (local CPU + Ollama inference, or CUDA GPU on Kaggle)
 
 # Geospatial & Image Processing
 rasterio>=1.4.0,<2.0.0
 numpy>=1.26.0,<3.0.0
+scipy>=1.13.0,<2.0.0
 Pillow>=10.4.0,<12.0.0
 scikit-image>=0.24.0,<1.0.0
 opencv-python-headless>=4.10.0.84,<5.0.0
@@ -15,12 +16,13 @@ pyyaml>=6.0.1,<7.0.0
 gradio>=4.40.0,<5.0.0
 pytest>=8.2.0,<9.0.0
 
-# Deep Learning & VLM (CPU inference supported)
+# Deep Learning & VLM (required for PyTorch/transformers backend & Kaggle fine-tuning;
+# optional if running local inference exclusively via Ollama: `ollama pull qwen2.5vl:3b`)
 torch>=2.4.0,<3.0.0
-transformers>=4.45.0,<5.0.0
+transformers>=4.49.0,<5.0.0
 peft>=0.13.0,<1.0.0
 accelerate>=0.34.0,<1.0.0
+qwen-vl-utils>=0.0.8
 
-# Note: bitsandbytes is required only for 4-bit QLoRA fine-tuning on NVIDIA GPU (e.g., Google Colab).
-# It is optional for local CPU inference. Uncomment when running in a CUDA-enabled training environment:
+# Optional — required only for 4-bit QLoRA fine-tuning on NVIDIA CUDA GPU (Kaggle/Colab):
 # bitsandbytes>=0.43.0,<1.0.0

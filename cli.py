@@ -46,6 +46,10 @@ def main() -> None:
         "--device", default=None, choices=["cpu", "cuda"],
         help="Force device (default: auto)",
     )
+    vqa_p.add_argument(
+        "--backend", default=None, choices=["auto", "ollama", "openai", "transformers", "mock"],
+        help="VLM backend (default: auto)",
+    )
 
     # ── Caption subcommand ──────────────────────────────────────────────
     cap_p = sub.add_parser("caption", help="Image captioning / scene description")
@@ -58,6 +62,10 @@ def main() -> None:
     cap_p.add_argument(
         "--device", default=None, choices=["cpu", "cuda"],
         help="Force device (default: auto)",
+    )
+    cap_p.add_argument(
+        "--backend", default=None, choices=["auto", "ollama", "openai", "transformers", "mock"],
+        help="VLM backend (default: auto)",
     )
 
     args = parser.parse_args()
@@ -77,6 +85,8 @@ def main() -> None:
         vlm_kwargs["device"] = args.device
     if args.adapter:
         vlm_kwargs["adapter_path"] = args.adapter
+    if args.backend:
+        vlm_kwargs["backend"] = args.backend
     vlm_client = get_vlm(**vlm_kwargs)
 
     # ── Run tool ────────────────────────────────────────────────────────
