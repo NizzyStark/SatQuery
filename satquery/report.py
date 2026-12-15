@@ -14,8 +14,50 @@ from __future__ import annotations
 import base64
 import html
 import json
+import re
 from pathlib import Path
 from typing import Any
+
+
+def _render_markdown_safe(raw_text: str) -> str:
+    """Safely escape text and convert simple Markdown (headings, bold, bullets) to HTML."""
+    escaped = html.escape(raw_text or "")
+    lines = escaped.splitlines()
+    out: list[str] = []
+    in_list = False
+
+    def _inline(s: str) -> str:
+        s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
+        s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
+        return s
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            if in_list:
+                out.append("</ul>")
+                in_list = False
+            continue
+        heading_match = re.match(r"^#{1,4}\s+(.+)$", stripped)
+        if heading_match:
+            if in_list:
+                out.append("</ul>")
+                in_list = False
+            out.append(f"<h4 style='margin:0.75rem 0 0.25rem 0;'>{_inline(heading_match.group(1))}</h4>")
+        elif stripped.startswith(("- ", "* ")):
+            if not in_list:
+                out.append("<ul style='margin:0.25rem 0 0.5rem 1.25rem;'>")
+                in_list = True
+            out.append(f"<li>{_inline(stripped[2:])}</li>")
+        else:
+            if in_list:
+                out.append("</ul>")
+                in_list = False
+            out.append(f"<p style='margin:0.4rem 0;'>{_inline(stripped)}</p>")
+
+    if in_list:
+        out.append("</ul>")
+    return "\n".join(out) if out else ""
 
 
 def _image_to_base64_uri(image_path: str | Path | None) -> str | None:
@@ -54,7 +96,7 @@ def generate_html_report(trace: dict[str, Any], output_path: str | Path | None =
     latency = trace.get("latency_s", 0.0)
 
     outputs = trace.get("outputs", {})
-    text = html.escape(str(outputs.get("text", "")))
+    text = _render_markdown_safe(str(outputs.get("text", "")))
     confidence = float(outputs.get("confidence", 0.0))
     conf_pct = round(confidence * 100.0, 1)
 

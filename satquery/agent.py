@@ -324,14 +324,24 @@ class SatQueryAgent:
                     vlm=self.vlm,
                 )
             elif tool_name == "caption":
-                detail = validated_params.get("detail", "detailed")
+                if "detail" in params:
+                    detail = validated_params.get("detail", "detailed")
+                else:
+                    q_low = query.lower()
+                    wants_brief = any(k in q_low for k in ("brief", "short", "one sentence", "concise"))
+                    detail = "brief" if wants_brief else "detailed"
                 tool_result = caption(
                     image_dicts[0],
                     detail=detail,
                     vlm=self.vlm,
                 )
             elif tool_name == "change_analyze":
-                c_mode = validated_params.get("mode", "describe")
+                if "mode" in params:
+                    c_mode = validated_params.get("mode", "describe")
+                else:
+                    q_low = query.strip().lower()
+                    is_specific_q = q_low.startswith(("has ", "is ", "are ", "did ", "does ", "how ", "where "))
+                    c_mode = "vqa" if is_specific_q else "describe"
                 diff_thr = validated_params.get("diff_threshold")
                 tool_result = change_analyze(
                     image_dict_before=image_dicts[0],

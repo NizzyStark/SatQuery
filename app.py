@@ -386,6 +386,17 @@ def main() -> None:
         help="Override VLM backend (default: auto-detect Ollama on CPU / transformers on CUDA)",
     )
     parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Override HuggingFace VLM model ID (e.g. Qwen/Qwen2.5-VL-7B-Instruct)",
+    )
+    parser.add_argument(
+        "--no-adapter",
+        action="store_true",
+        help="Disable auto-loading models/lora_adapter (use clean base model weights)",
+    )
+    parser.add_argument(
         "--preload",
         action="store_true",
         help="Pre-load the VLM into GPU/RAM at startup so the first query is fast",
@@ -401,6 +412,10 @@ def main() -> None:
         os.environ["SATQUERY_VLM_BACKEND"] = args.backend
         if args.backend == "mock":
             os.environ["SATQUERY_MOCK_VLM"] = "1"
+    if args.model:
+        os.environ["SATQUERY_MODEL"] = args.model
+    if args.no_adapter:
+        os.environ["SATQUERY_DISABLE_ADAPTER"] = "1"
     if args.no_4bit:
         os.environ["SATQUERY_USE_4BIT"] = "0"
 

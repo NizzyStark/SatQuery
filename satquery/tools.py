@@ -65,14 +65,19 @@ def get_vlm(
     """
     global _vlm_instance
     if _vlm_instance is None:
-        # Auto-detect default fine-tuned adapter ONLY if it is a genuine, compatible PEFT checkpoint
-        if adapter_path is None:
-            valid_adapter, _ = is_compatible_peft_adapter("models/lora_adapter")
+        resolved_model = model_name or os.environ.get("SATQUERY_MODEL") or "Qwen/Qwen2.5-VL-3B-Instruct"
+        disable_adapter = os.environ.get("SATQUERY_DISABLE_ADAPTER", "0").strip().lower() in {"1", "true", "yes"}
+        # Auto-detect default fine-tuned adapter ONLY if enabled & compatible with active base model
+        if adapter_path is None and not disable_adapter:
+            valid_adapter, _ = is_compatible_peft_adapter(
+                "models/lora_adapter",
+                expected_base_model=resolved_model,
+            )
             if valid_adapter:
                 adapter_path = "models/lora_adapter"
         _vlm_instance = VLMClient(
-            model_name=model_name or "Qwen/Qwen2.5-VL-3B-Instruct",
-            adapter_path=adapter_path,
+            model_name=resolved_model,
+            adapter_path=None if disable_adapter else adapter_path,
             **kwargs,
         )
     return _vlm_instance
@@ -546,26 +551,66 @@ def change_analyze(
     pil_before = render_for_vlm(image_dict_before)
     pil_after = render_for_vlm(image_dict_after)
 
+    # Compute grounded spatial & brightness summary from the computed change mask
+    h_m, w_m = change_mask.shape
+    mid_h, mid_w = max(1, h_m // 2), max(1, w_m // 2)
+    region_shares: list[tuple[str, float]] = []
+    if changed_pixels > 0:
+        quadrants = [
+            ("upper-left", change_mask[:mid_h, :mid_w]),
+            ("upper-right", change_mask[:mid_h, mid_w:]),
+            ("lower-left", change_mask[mid_h:, :mid_w]),
+            ("lower-right", change_mask[mid_h:, mid_w:]),
+        ]
+        for q_name, q_mask in quadrants:
+            share = 100.0 * float(np.sum(q_mask)) / float(changed_pixels)
+            if share >= 15.0:
+                region_shares.append((q_name, round(share, 1)))
+        region_shares.sort(key=lambda item: item[1], reverse=True)
+
+    region_hint = (
+        "Most change pixels are concentrated in: "
+        + ", ".join(f"{name} ({pct}%)" for name, pct in region_shares)
+        + ". "
+        if region_shares
+        else ""
+    )
+
+    brightness_hint = ""
+    if changed_pixels > 0:
+        mean_before = float(np.mean(arr_before[:, change_mask]))
+        mean_after = float(np.mean(arr_after[:, change_mask]))
+        delta = mean_after - mean_before
+        scale = max(1.0, float(np.max(arr_before) - np.min(arr_before)))
+        if delta < -0.05 * scale:
+            brightness_hint = "Changed areas generally became darker in Image 2 compared to Image 1 (e.g. ice/snow melt to open water, or shadow/flooding). "
+        elif delta > 0.05 * scale:
+            brightness_hint = "Changed areas generally became brighter in Image 2 compared to Image 1 (e.g. new snow/ice, clouds, clearing, or bright surfaces). "
+
     d1 = dates[0].strip() if dates and len(dates) >= 1 and dates[0] else ""
     d2 = dates[1].strip() if dates and len(dates) >= 2 and dates[1] else ""
     t1_label = f"Image 1 (acquired {d1})" if d1 else "Image 1"
     t2_label = f"Image 2 (acquired {d2})" if d2 else "Image 2"
 
     if mode == "describe":
+        user_focus = f" User request: {query}\n" if query else ""
         vlm_prompt = (
             "You are an expert remote-sensing change analyst. "
-            f"{t1_label} is the earlier image and {t2_label} is the later image. "
-            f"Approximately {change_pct}% of the area shows change. "
-            "Describe what changed and where the changes occurred. "
-            "Be specific about locations (upper-left, centre, etc.) and "
-            "types of change (new construction, deforestation, flooding, etc.)."
+            f"{t1_label} is the earlier satellite image and {t2_label} is the later satellite image. "
+            f"Pixel-difference analysis detected change across approximately {change_pct}% of the scene. "
+            f"{region_hint}{brightness_hint}{user_focus}"
+            "Directly compare the two images and describe ONLY the visual changes you actually observe "
+            "(such as river/water or ice/snow changes, seasonal vegetation shifts, clouds, flooding, clearing, or urban growth). "
+            "Do not invent changes that are not visible, and do not repeat the same point across multiple sections. "
+            "Write a clear, concise summary in 3-5 sentences and finish cleanly."
         )
     else:  # vqa mode
         vlm_prompt = (
             "You are an expert remote-sensing change analyst. "
-            f"{t1_label} is the earlier image and {t2_label} is the later image. "
-            f"Approximately {change_pct}% of the area shows change. "
-            f"Answer the following question about the changes:\n\n"
+            f"{t1_label} is the earlier satellite image and {t2_label} is the later satellite image. "
+            f"Pixel-difference analysis detected change across approximately {change_pct}% of the scene. "
+            f"{region_hint}{brightness_hint}"
+            "Base your answer strictly on what is visually observable in the two images without repeating yourself.\n\n"
             f"Question: {query}\n"
             "Answer:"
         )
@@ -573,7 +618,7 @@ def change_analyze(
     vlm_result = vlm_client.generate(
         images=[pil_before, pil_after],
         prompt=vlm_prompt,
-        max_new_tokens=256,
+        max_new_tokens=220,
     )
 
     # ── Confidence ───────────────────────────────────────────────────────
