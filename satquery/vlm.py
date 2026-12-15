@@ -177,7 +177,6 @@ class VLMClient:
     ) -> None:
         self.model_name = model_name
         self.adapter_path = adapter_path
-        self.max_image_pixels = max_image_pixels
         self.timeout = float(timeout)
 
         raw_backend = (backend or os.environ.get("SATQUERY_VLM_BACKEND") or "auto").strip().lower()
@@ -198,6 +197,15 @@ class VLMClient:
             self._device = "cuda" if torch.cuda.is_available() else "cpu"
         else:
             self._device = "cpu"
+
+        # Higher default image resolution on CUDA GPUs for sharper small-feature recognition
+        env_pixels = os.environ.get("SATQUERY_MAX_PIXELS")
+        if env_pixels and env_pixels.isdigit():
+            self.max_image_pixels = int(env_pixels)
+        elif max_image_pixels == MAX_IMAGE_PIXELS and self._device == "cuda":
+            self.max_image_pixels = 672 * 672
+        else:
+            self.max_image_pixels = max_image_pixels
 
         # Resolve quantisation strategy
         if use_4bit is not None:
@@ -621,10 +629,11 @@ class VLMClient:
                 **inputs,
                 max_new_tokens=max_new_tokens,
                 do_sample=False,
-                repetition_penalty=1.15,
+                repetition_penalty=1.08,
                 no_repeat_ngram_size=4,
                 return_dict_in_generate=True,
                 output_scores=True,
+                output_logits=True,
             )
 
         input_len = inputs["input_ids"].shape[1]
@@ -633,7 +642,8 @@ class VLMClient:
             generated_ids, skip_special_tokens=True
         )[0].strip()
 
-        confidence = self._compute_confidence(outputs.scores)
+        raw_scores = getattr(outputs, "logits", None) or outputs.scores
+        confidence = self._compute_confidence(raw_scores)
 
         return {
             "text": text_out,
@@ -723,11 +733,11 @@ class VLMClient:
 
     @staticmethod
     def _compute_confidence(scores: Any) -> float:
-        """Compute geometric-mean top-token probability from generation scores."""
+        """Compute mean top-token probability from generation logits/scores."""
         if not scores:
             return 0.0
 
-        log_probs: list[float] = []
+        top_probs: list[float] = []
         for score in scores:
             if hasattr(score, "detach"):
                 import torch
@@ -743,10 +753,9 @@ class VLMClient:
             else:
                 top_prob = 0.85
 
-            log_probs.append(math.log(max(top_prob, 1e-12)))
+            top_probs.append(min(1.0, max(0.0, top_prob)))
 
-        mean_log = sum(log_probs) / len(log_probs)
-        return min(1.0, max(0.0, math.exp(mean_log)))
+        return min(1.0, max(0.0, sum(top_probs) / len(top_probs)))
 
     # ── Convenience properties ──────────────────────────────────────────
 

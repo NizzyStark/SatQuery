@@ -578,39 +578,48 @@ def change_analyze(
 
     brightness_hint = ""
     if changed_pixels > 0:
-        mean_before = float(np.mean(arr_before[:, change_mask]))
-        mean_after = float(np.mean(arr_after[:, change_mask]))
-        delta = mean_after - mean_before
+        # Per-pixel brightness delta across channels so opposing changes
+        # (e.g. river ice melting dark + clouds/snow brightening land) don't cancel out
+        pix_before = np.mean(arr_before[:, change_mask], axis=0)
+        pix_after = np.mean(arr_after[:, change_mask], axis=0)
+        pix_delta = pix_after - pix_before
         scale = max(1.0, float(np.max(arr_before) - np.min(arr_before)))
-        if delta < -0.05 * scale:
-            brightness_hint = "Changed areas generally became darker in Image 2 compared to Image 1 (e.g. ice/snow melt to open water, or shadow/flooding). "
-        elif delta > 0.05 * scale:
-            brightness_hint = "Changed areas generally became brighter in Image 2 compared to Image 1 (e.g. new snow/ice, clouds, clearing, or bright surfaces). "
+        thr = 0.05 * scale
+        darker_pct = round(100.0 * float(np.sum(pix_delta < -thr)) / float(changed_pixels), 1)
+        brighter_pct = round(100.0 * float(np.sum(pix_delta > thr)) / float(changed_pixels), 1)
+        parts: list[str] = []
+        if darker_pct >= 15.0:
+            parts.append(f"{darker_pct}% of changed pixels became darker in Image 2 (bright in Image 1 → dark in Image 2)")
+        if brighter_pct >= 15.0:
+            parts.append(f"{brighter_pct}% of changed pixels became brighter in Image 2 (dark in Image 1 → bright in Image 2)")
+        if parts:
+            brightness_hint = "Brightness direction: " + "; ".join(parts) + ". "
 
     d1 = dates[0].strip() if dates and len(dates) >= 1 and dates[0] else ""
     d2 = dates[1].strip() if dates and len(dates) >= 2 and dates[1] else ""
-    t1_label = f"Image 1 (acquired {d1})" if d1 else "Image 1"
-    t2_label = f"Image 2 (acquired {d2})" if d2 else "Image 2"
+    t1_label = f"Image 1 (BEFORE, acquired {d1})" if d1 else "Image 1 (BEFORE / earlier)"
+    t2_label = f"Image 2 (AFTER, acquired {d2})" if d2 else "Image 2 (AFTER / later)"
 
     if mode == "describe":
         user_focus = f" User request: {query}\n" if query else ""
         vlm_prompt = (
             "You are an expert remote-sensing change analyst. "
-            f"{t1_label} is the earlier satellite image and {t2_label} is the later satellite image. "
+            f"{t1_label} is the FIRST image and {t2_label} is the SECOND image. "
             f"Pixel-difference analysis detected change across approximately {change_pct}% of the scene. "
             f"{region_hint}{brightness_hint}{user_focus}"
-            "Directly compare the two images and describe ONLY the visual changes you actually observe "
-            "(such as river/water or ice/snow changes, seasonal vegetation shifts, clouds, flooding, clearing, or urban growth). "
-            "Do not invent changes that are not visible, and do not repeat the same point across multiple sections. "
-            "Write a clear, concise summary in 3-5 sentences and finish cleanly."
+            "Carefully pay attention to the direction of change from Image 1 (BEFORE) to Image 2 (AFTER): "
+            "explicitly distinguish features that disappeared or turned darker (e.g. bright ice/snow melting into dark open water) "
+            "from features that appeared or turned brighter (e.g. new clouds, snow cover on land, clearing, or construction). "
+            "Report ONLY changes clearly visible between the two images without repeating points. "
+            "Write a crisp, factual 3-5 sentence summary and finish cleanly."
         )
     else:  # vqa mode
         vlm_prompt = (
             "You are an expert remote-sensing change analyst. "
-            f"{t1_label} is the earlier satellite image and {t2_label} is the later satellite image. "
+            f"{t1_label} is the FIRST image and {t2_label} is the SECOND image. "
             f"Pixel-difference analysis detected change across approximately {change_pct}% of the scene. "
             f"{region_hint}{brightness_hint}"
-            "Base your answer strictly on what is visually observable in the two images without repeating yourself.\n\n"
+            "Pay careful attention to the direction from Image 1 (BEFORE) to Image 2 (AFTER) and base your answer strictly on visually observable evidence.\n\n"
             f"Question: {query}\n"
             "Answer:"
         )
