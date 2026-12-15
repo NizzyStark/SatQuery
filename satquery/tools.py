@@ -67,14 +67,15 @@ def get_vlm(
     if _vlm_instance is None:
         resolved_model = model_name or os.environ.get("SATQUERY_MODEL") or "Qwen/Qwen2.5-VL-3B-Instruct"
         disable_adapter = os.environ.get("SATQUERY_DISABLE_ADAPTER", "0").strip().lower() in {"1", "true", "yes"}
-        # Auto-detect default fine-tuned adapter ONLY if enabled & compatible with active base model
+        # Auto-detect adapter from SATQUERY_ADAPTER or default models/lora_adapter if compatible
         if adapter_path is None and not disable_adapter:
+            candidate_adapter = os.environ.get("SATQUERY_ADAPTER") or "models/lora_adapter"
             valid_adapter, _ = is_compatible_peft_adapter(
-                "models/lora_adapter",
+                candidate_adapter,
                 expected_base_model=resolved_model,
             )
             if valid_adapter:
-                adapter_path = "models/lora_adapter"
+                adapter_path = candidate_adapter
         _vlm_instance = VLMClient(
             model_name=resolved_model,
             adapter_path=None if disable_adapter else adapter_path,

@@ -624,6 +624,7 @@ def evaluate_after_finetune(
     output_path: str = "docs/after_finetune.json",
     image_path: str = "demo/sample.png",
     backend: str | None = None,
+    model_name: str = DEFAULT_MODEL,
 ) -> dict[str, Any]:
     """Run baseline prompts using the fine-tuned LoRA adapter and store outputs."""
     from satquery.io import load_image
@@ -640,7 +641,7 @@ def evaluate_after_finetune(
         Image.fromarray(arr).save(image_path)
 
     img_dict = load_image(image_path)
-    client = VLMClient(adapter_path=adapter_dir, backend=backend)
+    client = VLMClient(model_name=model_name, adapter_path=adapter_dir, backend=backend)
 
     after_results: dict[str, Any] = {}
 
@@ -747,7 +748,7 @@ def main() -> None:
 
     if not args.skip_eval and log.get("neural_trained"):
         print("\nGenerating docs/after_finetune.json...")
-        after = evaluate_after_finetune(adapter_dir=args.output_dir)
+        after = evaluate_after_finetune(adapter_dir=args.output_dir, model_name=cfg.model_name)
         print(json.dumps(after, indent=2))
 
 

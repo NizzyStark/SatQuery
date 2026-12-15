@@ -392,6 +392,12 @@ def main() -> None:
         help="Override HuggingFace VLM model ID (e.g. Qwen/Qwen2.5-VL-7B-Instruct)",
     )
     parser.add_argument(
+        "--adapter",
+        type=str,
+        default=None,
+        help="Path to a PEFT LoRA adapter directory (e.g. /content/drive/MyDrive/SatQuery_Cache/lora_adapter_7b)",
+    )
+    parser.add_argument(
         "--no-adapter",
         action="store_true",
         help="Disable auto-loading models/lora_adapter (use clean base model weights)",
@@ -414,6 +420,8 @@ def main() -> None:
             os.environ["SATQUERY_MOCK_VLM"] = "1"
     if args.model:
         os.environ["SATQUERY_MODEL"] = args.model
+    if args.adapter:
+        os.environ["SATQUERY_ADAPTER"] = args.adapter
     if args.no_adapter:
         os.environ["SATQUERY_DISABLE_ADAPTER"] = "1"
     if args.no_4bit:
