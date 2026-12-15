@@ -382,17 +382,25 @@ def train(config: FinetuneConfig | None = None, **kwargs: Any) -> dict[str, Any]
             logger.info("Loading %s (4-bit=%s, dtype=%s)...", config.model_name, config.use_4bit, compute_dtype)
             base_model = AutoVLMModel.from_pretrained(config.model_name, **load_kwargs)
 
+            gc_kwargs = {"use_reentrant": False}
             if config.use_4bit:
                 base_model = prepare_model_for_kbit_training(
-                    base_model, use_gradient_checkpointing=config.gradient_checkpointing
+                    base_model,
+                    use_gradient_checkpointing=config.gradient_checkpointing,
+                    gradient_checkpointing_kwargs=gc_kwargs,
                 )
             elif config.gradient_checkpointing and hasattr(base_model, "gradient_checkpointing_enable"):
-                base_model.gradient_checkpointing_enable()
+                base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gc_kwargs)
+
+            if hasattr(base_model, "enable_input_require_grads"):
+                base_model.enable_input_require_grads()
 
             if hasattr(base_model, "config") and hasattr(base_model.config, "use_cache"):
                 base_model.config.use_cache = False
 
             model = get_peft_model(base_model, peft_config)
+            if hasattr(model, "enable_input_require_grads"):
+                model.enable_input_require_grads()
             model.print_trainable_parameters()
             neural_loaded = True
             logger.info("Successfully initialized QLoRA PEFT model on %s.", device)
