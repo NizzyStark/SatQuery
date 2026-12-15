@@ -191,6 +191,8 @@ class VLMClient:
         # Resolve quantisation strategy
         if use_4bit is not None:
             self._use_4bit = use_4bit
+        elif os.environ.get("SATQUERY_USE_4BIT") is not None:
+            self._use_4bit = os.environ["SATQUERY_USE_4BIT"].strip().lower() not in {"0", "false", "no"}
         else:
             self._use_4bit = self._device == "cuda"
 

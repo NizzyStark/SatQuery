@@ -94,7 +94,11 @@ def check_compatibility(
         return "Upload at least one satellite/aerial image to perform a compatibility check."
 
     files = [f for f in (file1, file2) if f]
-    mod_tags = [modality1 if modality1 != "auto" else None, modality2 if modality2 != "auto" else None]
+    mod_tags = [
+        modality1 if modality1 and modality1 != "auto" else None,
+        modality2 if modality2 and modality2 != "auto" else None,
+    ]
+    safe_mode = (mode or "auto").lower().replace("-", "_")
 
     try:
         images: list[dict[str, Any]] = []
@@ -103,7 +107,7 @@ def check_compatibility(
             img_dict = load_image(f_path, modality=tag)
             images.append(img_dict)
 
-        val_result = validate_inputs(images, mode=mode.lower().replace("-", "_"))
+        val_result = validate_inputs(images, mode=safe_mode)
 
         status = "PASSED" if val_result["passed"] else "FAILED"
         status_color = "#16a34a" if val_result["passed"] else "#dc2626"
@@ -133,17 +137,18 @@ def check_compatibility(
 
 
 def analyze_query(
-    query: str,
+    query: str | None,
     file1: str | None,
     file2: str | None,
-    mode: str = "auto",
-    modality1: str = "auto",
-    modality2: str = "auto",
-    date1: str = "",
-    date2: str = "",
+    mode: str | None = "auto",
+    modality1: str | None = "auto",
+    modality2: str | None = "auto",
+    date1: str | None = "",
+    date2: str | None = "",
 ) -> tuple[str, Image.Image | None, float, str, str | None, str | None]:
     """Execute SatQuery analysis pipeline via SatQueryAgent."""
-    if not query.strip():
+    query_str = (query or "").strip()
+    if not query_str:
         return (
             "Please enter a natural-language query.",
             None,
@@ -169,8 +174,11 @@ def analyze_query(
     agent = get_agent()
 
     # Load images with tags
-    mod_tags = [modality1 if modality1 != "auto" else None, modality2 if modality2 != "auto" else None]
-    raw_dates = [date1.strip(), date2.strip()]
+    mod_tags = [
+        modality1 if modality1 and modality1 != "auto" else None,
+        modality2 if modality2 and modality2 != "auto" else None,
+    ]
+    raw_dates = [(date1 or "").strip(), (date2 or "").strip()]
     active_dates = [d for f, d in zip((file1, file2), raw_dates) if f]
     image_dicts: list[dict[str, Any]] = []
     for i, f_path in enumerate(files):
@@ -178,11 +186,11 @@ def analyze_query(
         img_dict = load_image(f_path, modality=tag)
         image_dicts.append(img_dict)
 
-    clean_mode = mode.lower().replace("-", "_")
+    clean_mode = (mode or "auto").lower().replace("-", "_")
 
     # Run agent with optional acquisition dates
     run_kwargs: dict[str, Any] = {
-        "query": query,
+        "query": query_str,
         "images": image_dicts,
         "mode": clean_mode,
         "output_dir": out_dir,
@@ -201,6 +209,12 @@ def analyze_query(
         try:
             with Image.open(overlay_path) as im:
                 overlay_img = im.copy()
+        except Exception:
+            overlay_img = None
+    elif image_dicts:
+        # Single-image tools (VQA / caption) have no computed mask; show the rendered input image
+        try:
+            overlay_img = render_for_vlm(image_dicts[0])
         except Exception:
             overlay_img = None
 
@@ -328,8 +342,12 @@ def build_app():
                     summary_output = gr.Markdown()
 
                 with gr.Row():
-                    download_html = gr.File(label="Download HTML Report")
-                    download_json = gr.File(label="Download JSON Trace")
+                    if hasattr(gr, "DownloadButton"):
+                        download_html = gr.DownloadButton(label="Download HTML Report")
+                        download_json = gr.DownloadButton(label="Download JSON Trace")
+                    else:
+                        download_html = gr.File(label="Download HTML Report", interactive=False)
+                        download_json = gr.File(label="Download JSON Trace", interactive=False)
 
         # Preset query button handlers
         btn_desc.click(fn=lambda: EXAMPLE_QUERIES[0], outputs=[query_input])
@@ -367,12 +385,31 @@ def main() -> None:
         choices=["auto", "ollama", "openai", "transformers", "mock"],
         help="Override VLM backend (default: auto-detect Ollama on CPU / transformers on CUDA)",
     )
+    parser.add_argument(
+        "--preload",
+        action="store_true",
+        help="Pre-load the VLM into GPU/RAM at startup so the first query is fast",
+    )
+    parser.add_argument(
+        "--no-4bit",
+        action="store_true",
+        help="Load model in float16/bfloat16 instead of 4-bit NF4 (faster inference on 16 GB T4 GPU)",
+    )
     args = parser.parse_args()
 
     if args.backend:
         os.environ["SATQUERY_VLM_BACKEND"] = args.backend
         if args.backend == "mock":
             os.environ["SATQUERY_MOCK_VLM"] = "1"
+    if args.no_4bit:
+        os.environ["SATQUERY_USE_4BIT"] = "0"
+
+    if args.preload:
+        from satquery.tools import get_vlm
+
+        print("Pre-loading VLM model into memory...")
+        get_vlm()._load_model()
+        print("VLM ready.")
 
     is_kaggle = "KAGGLE_KERNEL_RUN_TYPE" in os.environ
     share_url = args.share or is_kaggle
@@ -388,6 +425,7 @@ def main() -> None:
         server_name=args.server_name,
         server_port=args.port,
         share=share_url,
+        allowed_paths=[tempfile.gettempdir()],
     )
 
 
