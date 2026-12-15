@@ -627,7 +627,7 @@ def change_analyze(
     vlm_result = vlm_client.generate(
         images=[pil_before, pil_after],
         prompt=vlm_prompt,
-        max_new_tokens=220,
+        max_new_tokens=280,
     )
 
     # ── Confidence ───────────────────────────────────────────────────────
@@ -968,20 +968,23 @@ def optsar_analyze(
     vlm_prompt = (
         "You are an expert remote-sensing analyst specializing in optical and SAR fusion. "
         "Image 1 is the optical image and Image 2 is the co-registered Synthetic Aperture Radar (SAR) image. "
-        f"Multi-sensor feature extraction yields:\n"
-        f"- Water coverage: {water_pct}% (both sensors agree on {water_both_pct}%)\n"
-        f"- Built-up coverage: {buildup_pct}% (both sensors agree on {buildup_both_pct}%)\n"
-        f"- Target analysis focus: {targets}.{query_context}\n\n"
-        "Provide a concise summary explaining:\n"
-        "1. What each sensor contributes (optical spectral reflectance vs SAR backscatter and physical structure).\n"
-        "2. The spatial distribution of water bodies and built-up infrastructure.\n"
-        "Conclude with a complete assessment without trailing off."
+        "Automated multi-sensor feature extraction produced these fused percentages of total scene area:\n"
+        f"- Combined water estimate (optical + SAR fusion): {water_pct}% of the scene "
+        f"(direct two-sensor overlap where both agree: {water_both_pct}%)\n"
+        f"- Combined built-up estimate (optical + SAR fusion): {buildup_pct}% of the scene "
+        f"(direct two-sensor overlap where both agree: {buildup_both_pct}%)\n"
+        f"- Target focus: {targets}.{query_context}\n\n"
+        "Note: 'combined estimate' is the fused total, while 'two-sensor overlap' is the subset where both sensors agree — do not confuse them.\n"
+        "In 3-5 clear, concise sentences:\n"
+        "1. Briefly state what each sensor contributes (optical color/reflectance vs. SAR backscatter/roughness).\n"
+        "2. Describe where water bodies and/or built-up areas appear in the scene, citing the exact percentages accurately.\n"
+        "Finish cleanly with a complete final sentence."
     )
 
     vlm_result = vlm_client.generate(
         images=[pil_opt, pil_sar],
         prompt=vlm_prompt,
-        max_new_tokens=256,
+        max_new_tokens=320,
     )
 
     # ── Confidence calculation ───────────────────────────────────────────

@@ -354,7 +354,18 @@ class SatQueryAgent:
                     dates=clean_dates if any(clean_dates) else None,
                 )
             elif tool_name == "optsar_analyze":
-                targets = validated_params.get("targets", "both")
+                if "targets" in params:
+                    targets = validated_params.get("targets", "both")
+                else:
+                    q_low = query.lower()
+                    mentions_water = any(k in q_low for k in ("water", "flood", "river", "lake", "coast", "harbor", "sea"))
+                    mentions_buildup = any(k in q_low for k in ("built-up", "built up", "urban", "building", "city", "infrastructure"))
+                    if mentions_water and not mentions_buildup:
+                        targets = "water"
+                    elif mentions_buildup and not mentions_water:
+                        targets = "built_up"
+                    else:
+                        targets = "both"
                 # Identify optical vs SAR dicts
                 opt_set = {"optical", "multispectral"}
                 if image_dicts[0].get("modality") in opt_set:
