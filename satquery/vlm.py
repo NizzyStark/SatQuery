@@ -226,11 +226,12 @@ class VLMClient:
 
     def _resolve_backend(self) -> str:
         """Resolve ``auto`` into a concrete backend without silent mock fallback."""
-        if self._requested_backend == "mock" or os.environ.get("SATQUERY_MOCK_VLM", "0") == "1":
-            return "mock"
-
+        # Explicit caller backend takes precedence over environment defaults
         if self._requested_backend != "auto":
             return self._requested_backend
+
+        if os.environ.get("SATQUERY_MOCK_VLM", "0") == "1":
+            return "mock"
 
         # Auto mode:
         # 1. Explicit OpenAI-compatible endpoint configured
@@ -394,7 +395,13 @@ class VLMClient:
             load_kwargs["quantization_config"] = quant_config
             load_kwargs["device_map"] = "auto"
         elif model_dtype is not None:
-            load_kwargs["torch_dtype"] = model_dtype
+            import transformers as _tf
+            _ver_parts = []
+            for _p in getattr(_tf, "__version__", "4.49.0").split(".")[:2]:
+                _digits = "".join(ch for ch in _p if ch.isdigit())
+                _ver_parts.append(int(_digits) if _digits else 0)
+            _dtype_key = "dtype" if tuple(_ver_parts) >= (4, 56) else "torch_dtype"
+            load_kwargs[_dtype_key] = model_dtype
 
         tried = [self.model_name] + [m for m in FALLBACK_MODELS if m != self.model_name]
         errors: list[str] = []
@@ -632,7 +639,6 @@ class VLMClient:
                 repetition_penalty=1.08,
                 no_repeat_ngram_size=4,
                 return_dict_in_generate=True,
-                output_scores=True,
                 output_logits=True,
             )
 
@@ -642,7 +648,7 @@ class VLMClient:
             generated_ids, skip_special_tokens=True
         )[0].strip()
 
-        raw_scores = getattr(outputs, "logits", None) or outputs.scores
+        raw_scores = getattr(outputs, "logits", None) or getattr(outputs, "scores", None)
         confidence = self._compute_confidence(raw_scores)
 
         return {
@@ -740,21 +746,31 @@ class VLMClient:
         top_probs: list[float] = []
         for score in scores:
             if hasattr(score, "detach"):
+                if score.numel() == 0:
+                    continue
                 import torch
-                probs = torch.softmax(score[0], dim=-1)
+                vec = score[0] if score.ndim > 1 else score
+                if vec.numel() == 0:
+                    continue
+                probs = torch.softmax(vec.float(), dim=-1)
                 top_prob = float(probs.max().item())
-            elif isinstance(score, np.ndarray):
-                arr = score[0] if score.ndim > 1 else score
-                exp_arr = np.exp(arr - np.max(arr))
-                probs = exp_arr / np.sum(exp_arr)
-                top_prob = float(np.max(probs))
-            elif isinstance(score, (list, tuple)):
-                top_prob = float(max(score))
+            elif isinstance(score, (np.ndarray, list, tuple)):
+                arr = np.asarray(score, dtype=np.float64)
+                if arr.size == 0:
+                    continue
+                vec = arr[0] if arr.ndim > 1 else arr
+                if vec.size == 0:
+                    continue
+                exp_arr = np.exp(vec - np.max(vec))
+                denom = float(np.sum(exp_arr))
+                top_prob = float(np.max(exp_arr) / denom) if denom > 0 else 0.0
             else:
                 top_prob = 0.85
 
             top_probs.append(min(1.0, max(0.0, top_prob)))
 
+        if not top_probs:
+            return 0.0
         return min(1.0, max(0.0, sum(top_probs) / len(top_probs)))
 
     # ── Convenience properties ──────────────────────────────────────────

@@ -249,12 +249,13 @@ def prepare_multimodal_batch(
     else:
         pad_id = None
 
+    # Do NOT truncate multimodal inputs (truncating Qwen2.5-VL <|image_pad|> tokens causes
+    # 'Image features and image tokens do not match' crashes); image size is capped via max_image_pixels.
     batch_inputs = processor(
         text=full_texts,
         images=images,
         padding=True,
-        truncation=True,
-        max_length=max_seq_len,
+        truncation=False,
         return_tensors="pt",
     )
 
@@ -271,8 +272,7 @@ def prepare_multimodal_batch(
             text=[p_text],
             images=[img],
             padding=False,
-            truncation=True,
-            max_length=max_seq_len,
+            truncation=False,
             return_tensors="pt",
         )
         prompt_len = int(p_inputs["input_ids"].shape[1])

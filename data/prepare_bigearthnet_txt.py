@@ -42,7 +42,6 @@ BIGEARTHNET_19_CLASSES = [
     "Mixed forest",
     "Natural grassland and sparsely vegetated areas",
     "Moors, heathland and sclerophyllous vegetation",
-    "Sclerophyllous vegetation",
     "Transitional woodland, shrub",
     "Beaches, dunes, sands",
     "Inland wetlands",

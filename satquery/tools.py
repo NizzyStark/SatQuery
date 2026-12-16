@@ -64,6 +64,24 @@ def get_vlm(
     model. Call ``reset_vlm()`` to force a fresh load.
     """
     global _vlm_instance
+    if _vlm_instance is not None:
+        req_backend = kwargs.get("backend")
+        needs_recreate = (
+            (model_name is not None and model_name != _vlm_instance.model_name)
+            or (adapter_path is not None and adapter_path != _vlm_instance.adapter_path)
+            or (req_backend is not None and req_backend.strip().lower() != _vlm_instance._requested_backend)
+        )
+        if needs_recreate:
+            logger.warning(
+                "get_vlm() called with updated configuration (model=%s, adapter=%s, backend=%s); "
+                "reinitializing shared VLM singleton.",
+                model_name,
+                adapter_path,
+                req_backend,
+            )
+            _vlm_instance.unload()
+            _vlm_instance = None
+
     if _vlm_instance is None:
         resolved_model = model_name or os.environ.get("SATQUERY_MODEL") or "Qwen/Qwen2.5-VL-3B-Instruct"
         disable_adapter = os.environ.get("SATQUERY_DISABLE_ADAPTER", "0").strip().lower() in {"1", "true", "yes"}
@@ -861,6 +879,19 @@ def _fuse_optsar(
     stats : dict[str, Any]
     """
     total_pixels = opt_water.size
+
+    if total_pixels == 0:
+        empty_w = np.zeros_like(opt_water, dtype=bool)
+        empty_b = np.zeros_like(opt_buildup, dtype=bool)
+        return empty_w, empty_b, {
+            "water_pct": 0.0,
+            "water_both_pct": 0.0,
+            "water_agreement_ratio": 1.0,
+            "built_up_pct": 0.0,
+            "built_up_both_pct": 0.0,
+            "built_up_agreement_ratio": 1.0,
+            "total_pixels": 0,
+        }
 
     # Water fusion
     water_both = opt_water & sar_water

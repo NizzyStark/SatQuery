@@ -104,7 +104,7 @@ class SatQueryAgent:
         vlm: VLMClient | None = None,
         output_dir: str | Path | None = None,
     ) -> None:
-        self.config_path = config_path or "configs/registry.yaml"
+        self.config_path = config_path
         self.registry = _load_registry(self.config_path)
         self.vlm = vlm
         self.output_dir = Path(output_dir) if output_dir else None
