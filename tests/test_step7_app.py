@@ -10,10 +10,12 @@ from __future__ import annotations
 
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+import warnings
 import numpy as np
 from PIL import Image
+import pytest
 
-from app import analyze_query, check_compatibility, reset_agent
+from app import _extract_file_path, analyze_query, build_app, check_compatibility, reset_agent
 
 
 def _create_sample_png(path: Path, color=(100, 150, 200)) -> str:
@@ -96,3 +98,25 @@ def test_analyze_query_pipeline(mock_agent_cls, tmp_path: Path):
     # Verify date1 was forwarded to agent.run
     assert mock_agent.run.call_args.kwargs.get("dates") == ["2024-05-01"]
     reset_agent()
+
+
+def test_extract_file_path_variants(tmp_path: Path):
+    """Ensure Gradio 4/5/6 file representations normalize cleanly to a path string."""
+    sample = tmp_path / "img.png"
+    assert _extract_file_path(None) is None
+    assert _extract_file_path("") is None
+    assert _extract_file_path(str(sample)) == str(sample)
+    assert _extract_file_path(sample) == str(sample)
+    assert _extract_file_path({"path": str(sample)}) == str(sample)
+    assert _extract_file_path(MagicMock(path=str(sample))) == str(sample)
+
+
+def test_build_app_no_gradio_theme_warning():
+    """Verify build_app() constructs cleanly without Gradio 6 Blocks(theme=...) deprecation warnings."""
+    pytest.importorskip("gradio")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", UserWarning)
+        demo = build_app()
+    assert demo is not None
+    theme_warnings = [w for w in caught if "theme" in str(w.message).lower()]
+    assert not theme_warnings, f"Unexpected Gradio theme warning: {theme_warnings}"

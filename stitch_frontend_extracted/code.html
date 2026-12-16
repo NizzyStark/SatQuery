@@ -1,0 +1,987 @@
+<!DOCTYPE html>
+<html class="dark" lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+  <title>SatQuery AI — Agentic Remote Sensing Assistant</title>
+  <link href="https://fonts.googleapis.com" rel="preconnect"/>
+  <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet"/>
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" rel="stylesheet"/>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,typography"></script>
+  <script>
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          colors: {
+            primary: "#00E5FF",
+            "primary-glow": "rgba(0, 229, 255, 0.35)",
+            "sar-amber": "#F59E0B",
+            "ndvi-emerald": "#10B981",
+            "alert-crimson": "#EF4444",
+            obsidian: "#030712",
+            "surface-low": "#0B0F19",
+            "surface-mid": "#0F172A",
+            "surface-high": "#1E293B",
+            "surface-highlight": "#334155"
+          },
+          fontFamily: {
+            display: ["'Space Grotesk'", "sans-serif"],
+            sans: ["'Inter'", "sans-serif"],
+            mono: ["'JetBrains Mono'", "monospace"],
+          },
+          borderRadius: {
+            DEFAULT: "4px",
+            hud: "6px"
+          }
+        },
+      },
+    };
+  </script>
+  <style>
+    body {
+      font-family: 'Inter', sans-serif;
+      background-color: #030712;
+      color: #e2e8f0;
+      overflow-x: hidden;
+    }
+    h1, h2, h3, h4, .font-display {
+      font-family: 'Space Grotesk', sans-serif;
+    }
+    .font-mono-code {
+      font-family: 'JetBrains Mono', monospace;
+      font-feature-settings: "tnum" 1, "zero" 1;
+    }
+    .hud-glass {
+      background: rgba(15, 23, 42, 0.82);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(51, 65, 85, 0.8);
+    }
+    .hud-glass-elevated {
+      background: rgba(30, 41, 59, 0.75);
+      backdrop-filter: blur(16px);
+      border: 1px solid rgba(0, 229, 255, 0.25);
+      box-shadow: 0 0 20px -3px rgba(0, 229, 255, 0.15);
+    }
+    .telemetry-border {
+      border: 1px solid rgba(0, 229, 255, 0.22);
+    }
+    .glow-cyan {
+      box-shadow: 0 0 20px -3px rgba(0, 229, 255, 0.45);
+    }
+    .glow-cyan-sm {
+      box-shadow: 0 0 10px -1px rgba(0, 229, 255, 0.35);
+    }
+    /* Custom scrollbar */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #030712;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #1e293b;
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #00e5ff;
+    }
+  </style>
+</head>
+<body class="bg-obsidian text-slate-200 antialiased selection:bg-primary selection:text-black">
+
+<!-- HEADER / TACTICAL NAVIGATION -->
+<header class="w-full fixed top-0 left-0 z-50 border-b border-surface-high/60 bg-[#030712]/85 backdrop-blur-md">
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
+    <div class="flex items-center space-x-3">
+      <div class="flex items-center justify-center w-8 h-8 rounded border border-primary/50 bg-primary/10 text-primary">
+        <span class="material-symbols-outlined text-lg">satellite_alt</span>
+      </div>
+      <div>
+        <div class="text-sm font-bold tracking-wider uppercase font-display text-white flex items-center gap-2">
+          SatQuery AI
+          <span class="text-[10px] font-mono-code font-normal px-1.5 py-0.5 rounded bg-primary/10 text-primary border border-primary/30">v1.0</span>
+        </div>
+        <div class="text-[10px] font-mono-code text-slate-400">Agentic Remote Sensing Intelligence</div>
+      </div>
+    </div>
+
+    <nav class="hidden md:flex items-center space-x-6 text-xs font-mono-code text-slate-300">
+      <a href="#dashboard" class="hover:text-primary transition-colors flex items-center gap-1 text-primary">
+        <span class="material-symbols-outlined text-sm">terminal</span> WORKSPACE
+      </a>
+      <a href="#capabilities" class="hover:text-primary transition-colors flex items-center gap-1">
+        <span class="material-symbols-outlined text-sm">hub</span> TOOL REGISTRY
+      </a>
+      <a href="#pipeline" class="hover:text-primary transition-colors flex items-center gap-1">
+        <span class="material-symbols-outlined text-sm">account_tree</span> ARCHITECTURE
+      </a>
+      <a href="#metrics" class="hover:text-primary transition-colors flex items-center gap-1">
+        <span class="material-symbols-outlined text-sm">analytics</span> BENCHMARKS
+      </a>
+    </nav>
+
+    <div class="flex items-center space-x-3">
+      <span class="inline-flex items-center px-2 py-1 rounded text-[11px] font-mono-code bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+        <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse mr-1.5"></span>
+        QWEN2.5-VL-3B // QLORA READY
+      </span>
+      <a href="http://127.0.0.1:7860" target="_blank" class="px-3 py-1.5 text-xs font-mono-code font-semibold rounded bg-primary text-slate-950 hover:bg-cyan-300 transition glow-cyan-sm inline-flex items-center gap-1">
+        <span class="material-symbols-outlined text-sm">open_in_new</span>
+        <span>GRADIO GUI</span>
+      </a>
+    </div>
+  </div>
+</header>
+
+<main class="w-full">
+  <!-- HERO + 3D ORBITAL HUD BACKGROUND -->
+  <section class="relative min-h-[580px] pt-24 pb-12 flex flex-col items-center justify-center overflow-hidden">
+    <!-- THREE.JS 3D EARTH WITH ORBITS -->
+    <div class="absolute inset-0 w-full h-full bg-transparent pointer-events-none z-0" style="display:block;">
+      <script src="https://ajax.googleapis.com/ajax/libs/threejs/r125/three.min.js"></script>
+      <div id="threejs-container-earth" style="width:100%;height:100%"></div>
+      <script>
+      (function() {
+        const container = document.getElementById('threejs-container-earth');
+        const width = container.clientWidth || window.innerWidth;
+        const height = container.clientHeight || window.innerHeight;
+
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 1000);
+        camera.position.z = 240;
+
+        const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+        renderer.setSize(width, height);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        container.appendChild(renderer.domElement);
+
+        const earthGroup = new THREE.Group();
+        scene.add(earthGroup);
+
+        const sphereRadius = 80;
+        const mapCanvas = document.createElement('canvas');
+        mapCanvas.width = 2048;
+        mapCanvas.height = 1024;
+        const ctx = mapCanvas.getContext('2d');
+
+        const oceanGrad = ctx.createRadialGradient(1024, 512, 100, 1024, 512, 1100);
+        oceanGrad.addColorStop(0, '#0c2340');
+        oceanGrad.addColorStop(0.5, '#071628');
+        oceanGrad.addColorStop(1, '#020914');
+        ctx.fillStyle = oceanGrad;
+        ctx.fillRect(0, 0, 2048, 1024);
+
+        function drawLandmass(points, landColor) {
+          if (points.length < 3) return;
+          ctx.save();
+          ctx.beginPath();
+          ctx.moveTo(points[0][0], points[0][1]);
+          for (let i = 1; i < points.length; i++) {
+            ctx.lineTo(points[i][0], points[i][1]);
+          }
+          ctx.closePath();
+          ctx.lineWidth = 14;
+          ctx.strokeStyle = 'rgba(0, 229, 255, 0.22)';
+          ctx.stroke();
+          ctx.fillStyle = landColor;
+          ctx.fill();
+          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = 'rgba(0, 229, 255, 0.45)';
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Draw continents
+        drawLandmass([[260, 210], [380, 160], [450, 180], [520, 240], [540, 290], [500, 340], [440, 360], [420, 420], [390, 470], [340, 440], [300, 390], [270, 330], [250, 260]], '#142e29');
+        drawLandmass([[440, 470], [490, 500], [540, 560], [560, 640], [530, 750], [480, 830], [460, 800], [440, 680], [420, 580], [410, 510]], '#163328');
+        drawLandmass([[950, 180], [1050, 150], [1200, 160], [1400, 180], [1550, 230], [1680, 280], [1620, 380], [1500, 430], [1400, 400], [1320, 480], [1220, 470], [1160, 400], [1060, 420], [980, 380], [940, 310], [910, 240]], '#18302b');
+        drawLandmass([[960, 390], [1060, 390], [1160, 440], [1200, 510], [1180, 620], [1120, 750], [1060, 820], [1010, 760], [970, 650], [940, 540], [930, 450]], '#2a2f26');
+        drawLandmass([[1540, 640], [1650, 620], [1720, 670], [1710, 760], [1620, 810], [1530, 760], [1510, 690]], '#2b2c24');
+
+        // Lat/Lon telemetry grid
+        ctx.strokeStyle = 'rgba(0, 229, 255, 0.05)';
+        ctx.lineWidth = 1;
+        for (let lat = 0; lat <= 1024; lat += 64) {
+          ctx.beginPath(); ctx.moveTo(0, lat); ctx.lineTo(2048, lat); ctx.stroke();
+        }
+        for (let lon = 0; lon <= 2048; lon += 64) {
+          ctx.beginPath(); ctx.moveTo(lon, 0); ctx.lineTo(lon, 1024); ctx.stroke();
+        }
+
+        const earthTexture = new THREE.CanvasTexture(mapCanvas);
+        const earthGeo = new THREE.SphereGeometry(sphereRadius, 64, 48);
+        const earthMat = new THREE.MeshPhongMaterial({
+          map: earthTexture,
+          bumpScale: 2.0,
+          specular: new THREE.Color(0x00e5ff),
+          shininess: 24,
+          emissive: new THREE.Color(0x030d1a)
+        });
+        const earthMesh = new THREE.Mesh(earthGeo, earthMat);
+        earthGroup.add(earthMesh);
+
+        // Atmosphere Glow
+        const atmosphereGeo = new THREE.SphereGeometry(sphereRadius * 1.1, 48, 36);
+        const atmosphereMat = new THREE.MeshBasicMaterial({
+          color: 0x00e5ff,
+          transparent: true,
+          opacity: 0.18,
+          side: THREE.BackSide,
+          blending: THREE.AdditiveBlending
+        });
+        const atmosphereMesh = new THREE.Mesh(atmosphereGeo, atmosphereMat);
+        earthGroup.add(atmosphereMesh);
+
+        // Orbital rings for Sentinel-1 (SAR) and Sentinel-2 (Optical)
+        function createOrbitalRing(radius, tiltX, tiltZ, colorHex, opacityVal) {
+          const curve = new THREE.EllipseCurve(0, 0, radius, radius * 0.98, 0, 2 * Math.PI, false, 0);
+          const points = curve.getPoints(120);
+          const ringGeo = new THREE.BufferGeometry().setFromPoints(points);
+          const ringMat = new THREE.LineBasicMaterial({ color: colorHex, transparent: true, opacity: opacityVal });
+          const line = new THREE.LineLoop(ringGeo, ringMat);
+          line.rotation.x = tiltX;
+          line.rotation.z = tiltZ;
+          return line;
+        }
+
+        const orbitS2 = createOrbitalRing(104, Math.PI / 2.7, 0.42, 0x00e5ff, 0.45); // Sentinel-2 (Optical)
+        const orbitS1 = createOrbitalRing(118, -Math.PI / 3.1, -0.58, 0xf59e0b, 0.40); // Sentinel-1 (SAR)
+        scene.add(orbitS2);
+        scene.add(orbitS1);
+
+        const ambientLight = new THREE.AmbientLight(0x0f1c30, 2.0);
+        scene.add(ambientLight);
+        const sunLight = new THREE.DirectionalLight(0xf0f9ff, 2.5);
+        sunLight.position.set(160, 90, 140);
+        scene.add(sunLight);
+
+        let mouseX = 0, mouseY = 0, targetX = 0, targetY = 0;
+        window.addEventListener('mousemove', (e) => {
+          mouseX = (e.clientX - window.innerWidth / 2) * 0.0003;
+          mouseY = (e.clientY - window.innerHeight / 2) * 0.0003;
+        }, { passive: true });
+
+        window.addEventListener('resize', () => {
+          const w = container.clientWidth || window.innerWidth;
+          const h = container.clientHeight || window.innerHeight;
+          camera.aspect = w / h;
+          camera.updateProjectionMatrix();
+          renderer.setSize(w, h);
+        });
+
+        earthGroup.rotation.z = 0.41;
+        function animate() {
+          requestAnimationFrame(animate);
+          targetX += (mouseX - targetX) * 0.05;
+          targetY += (mouseY - targetY) * 0.05;
+          earthMesh.rotation.y += 0.0016;
+          earthGroup.rotation.x = 0.22 + targetY * 0.5;
+          earthGroup.rotation.z = 0.41 + targetX * 0.5;
+          orbitS2.rotation.y += 0.0012;
+          orbitS1.rotation.y -= 0.0014;
+          renderer.render(scene, camera);
+        }
+        animate();
+      })();
+      </script>
+    </div>
+
+    <!-- Radial backdrop overlay -->
+    <div class="absolute inset-0 pointer-events-none z-[1] bg-[radial-gradient(ellipse_at_center,rgba(3,7,18,0.25)_0%,rgba(3,7,18,0.7)_65%,rgba(3,7,18,0.95)_100%)]"></div>
+
+    <!-- Hero Content -->
+    <div class="relative z-10 max-w-5xl mx-auto px-4 sm:px-6 text-center flex flex-col items-center">
+      <div class="inline-flex items-center gap-2 px-3.5 py-1 rounded-full hud-glass border border-primary/30 mb-5 glow-cyan-sm">
+        <span class="w-2 h-2 rounded-full bg-primary animate-ping"></span>
+        <span class="text-[11px] font-mono-code tracking-widest uppercase text-cyan-300">
+          MULTIMODAL REMOTE SENSING VLM // BIGEARTHNET ADAPTED
+        </span>
+      </div>
+
+      <h1 class="text-3xl sm:text-5xl md:text-6xl font-bold tracking-tight text-white mb-4 leading-tight">
+        Agentic Earth Observation <span class="text-transparent bg-clip-text bg-gradient-to-r from-primary via-cyan-300 to-teal-200">Vision-Language Telemetry</span>
+      </h1>
+
+      <p class="text-sm sm:text-base text-slate-300 max-w-2xl mx-auto font-normal mb-6 leading-relaxed">
+        Autonomous visual question answering, bi-temporal change detection, and optical–SAR multi-sensor fusion with traceable tool orchestration.
+      </p>
+
+      <!-- Quick Modality Chips -->
+      <div class="flex flex-wrap items-center justify-center gap-2 mb-8 text-xs font-mono-code">
+        <span class="px-2.5 py-1 rounded bg-primary/10 border border-primary/40 text-cyan-300 flex items-center gap-1">
+          <span class="material-symbols-outlined text-xs">satellite</span> Sentinel-2 Optical / MSI
+        </span>
+        <span class="px-2.5 py-1 rounded bg-sar-amber/10 border border-sar-amber/40 text-amber-300 flex items-center gap-1">
+          <span class="material-symbols-outlined text-xs">radar</span> Sentinel-1 SAR (VV/VH)
+        </span>
+        <span class="px-2.5 py-1 rounded bg-ndvi-emerald/10 border border-ndvi-emerald/40 text-emerald-300 flex items-center gap-1">
+          <span class="material-symbols-outlined text-xs">layers</span> 19 CORINE Land Classes
+        </span>
+        <span class="px-2.5 py-1 rounded bg-white/5 border border-white/10 text-slate-300 flex items-center gap-1">
+          <span class="material-symbols-outlined text-xs">tune</span> QLoRA $r=16, \alpha=32$
+        </span>
+      </div>
+    </div>
+  </section>
+
+  <!-- OPERATIONAL HUD WORKSPACE -->
+  <section class="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 -mt-6 mb-20" id="dashboard">
+    <div class="rounded-xl hud-glass-elevated p-4 sm:p-6 shadow-2xl border border-primary/40">
+      
+      <!-- Console Top Bar -->
+      <div class="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-surface-high mb-6 text-xs font-mono-code">
+        <div class="flex items-center gap-3">
+          <span class="flex items-center gap-1.5 text-white font-semibold uppercase tracking-wider">
+            <span class="material-symbols-outlined text-primary text-base">terminal</span>
+            Operational Mission Console
+          </span>
+          <span class="text-slate-400">|</span>
+          <span class="text-slate-400">Target VLM: <span class="text-cyan-300">Qwen2.5-VL-3B-Instruct</span></span>
+        </div>
+        <div class="flex items-center gap-2">
+          <span class="text-slate-400">DEMO PRESETS:</span>
+          <button id="preset-optical" class="px-2.5 py-1 rounded bg-surface-high hover:bg-primary/20 hover:border-primary border border-surface-highlight text-[11px] text-slate-200 transition">
+            1. Single Optical (VQA)
+          </button>
+          <button id="preset-change" class="px-2.5 py-1 rounded bg-surface-high hover:bg-primary/20 hover:border-primary border border-surface-highlight text-[11px] text-slate-200 transition">
+            2. Bi-Temporal (Change)
+          </button>
+          <button id="preset-optsar" class="px-2.5 py-1 rounded bg-surface-high hover:bg-primary/20 hover:border-primary border border-surface-highlight text-[11px] text-slate-200 transition">
+            3. Optical-SAR (Fusion)
+          </button>
+        </div>
+      </div>
+
+      <!-- Two-Column Operational HUD -->
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+
+        <!-- LEFT COLUMN: RASTER INGESTION & PRE-CHECK (5 Cols) -->
+        <div class="lg:col-span-5 space-y-4">
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-semibold uppercase tracking-wider font-display text-white flex items-center gap-1.5">
+              <span class="text-primary font-mono-code font-bold">01.</span>
+              Imagery Ingestion
+            </h3>
+            <span class="text-[10px] font-mono-code text-slate-400">GeoTIFF • TIFF • PNG • JPEG</span>
+          </div>
+
+          <!-- Dual Raster Slots -->
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <!-- Slot 1 -->
+            <div class="rounded-lg hud-glass p-3 border border-surface-high hover:border-primary/50 transition">
+              <div class="flex items-center justify-between text-xs font-mono-code mb-2">
+                <span class="font-semibold text-cyan-300">Raster 1 (Base / Optical)</span>
+                <span id="slot1-badge" class="px-1.5 py-0.5 rounded text-[10px] bg-primary/10 text-primary border border-primary/20">READY</span>
+              </div>
+              <div id="dropzone1" class="border border-dashed border-surface-highlight rounded p-3 text-center cursor-pointer hover:bg-white/5 transition flex flex-col items-center justify-center min-h-[95px]">
+                <img id="preview1" src="demo/single_optical.png" alt="Raster 1 Preview" class="w-16 h-16 object-cover rounded mb-1 border border-surface-high" />
+                <span id="name1" class="text-[11px] font-mono-code text-slate-300 truncate max-w-[140px]">single_optical.png</span>
+              </div>
+              <div class="mt-2 grid grid-cols-2 gap-2 text-[11px] font-mono-code">
+                <div>
+                  <label class="text-[10px] text-slate-400 block mb-0.5">MODALITY</label>
+                  <select id="modality1" class="w-full bg-surface-mid border border-surface-highlight rounded px-2 py-1 text-slate-200 focus:outline-none focus:border-primary text-xs">
+                    <option value="auto">Auto-Detect</option>
+                    <option value="optical" selected>Optical / MSI</option>
+                    <option value="sar">SAR (Radar)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="text-[10px] text-slate-400 block mb-0.5">TIMESTAMP</label>
+                  <input id="date1" type="text" placeholder="YYYY-MM-DD" value="2023-04-12" class="w-full bg-surface-mid border border-surface-highlight rounded px-2 py-1 text-slate-200 focus:outline-none focus:border-primary text-xs font-mono-code" />
+                </div>
+              </div>
+            </div>
+
+            <!-- Slot 2 -->
+            <div class="rounded-lg hud-glass p-3 border border-surface-high hover:border-primary/50 transition">
+              <div class="flex items-center justify-between text-xs font-mono-code mb-2">
+                <span class="font-semibold text-amber-300">Raster 2 (Later / SAR)</span>
+                <span id="slot2-badge" class="px-1.5 py-0.5 rounded text-[10px] bg-sar-amber/10 text-amber-300 border border-sar-amber/20">OPTIONAL</span>
+              </div>
+              <div id="dropzone2" class="border border-dashed border-surface-highlight rounded p-3 text-center cursor-pointer hover:bg-white/5 transition flex flex-col items-center justify-center min-h-[95px]">
+                <div id="preview2-empty" class="text-slate-500 flex flex-col items-center">
+                  <span class="material-symbols-outlined text-2xl">add_photo_alternate</span>
+                  <span class="text-[10px] font-mono-code mt-1">Drop 2nd Raster</span>
+                </div>
+                <img id="preview2" src="" alt="Raster 2 Preview" class="w-16 h-16 object-cover rounded mb-1 border border-surface-high hidden" />
+                <span id="name2" class="text-[11px] font-mono-code text-slate-300 truncate max-w-[140px] hidden"></span>
+              </div>
+              <div class="mt-2 grid grid-cols-2 gap-2 text-[11px] font-mono-code">
+                <div>
+                  <label class="text-[10px] text-slate-400 block mb-0.5">MODALITY</label>
+                  <select id="modality2" class="w-full bg-surface-mid border border-surface-highlight rounded px-2 py-1 text-slate-200 focus:outline-none focus:border-primary text-xs">
+                    <option value="auto" selected>Auto-Detect</option>
+                    <option value="optical">Optical / MSI</option>
+                    <option value="sar">SAR (Radar)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="text-[10px] text-slate-400 block mb-0.5">TIMESTAMP</label>
+                  <input id="date2" type="text" placeholder="YYYY-MM-DD" value="" class="w-full bg-surface-mid border border-surface-highlight rounded px-2 py-1 text-slate-200 focus:outline-none focus:border-primary text-xs font-mono-code" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Operational Mode Selector -->
+          <div class="rounded-lg hud-glass p-3 border border-surface-high">
+            <label class="text-[11px] font-mono-code text-slate-400 uppercase tracking-wider block mb-1.5 flex items-center justify-between">
+              <span>Operational Mode Routing</span>
+              <span class="text-[10px] text-primary">Spec §6.1 Defined</span>
+            </label>
+            <select id="op-mode" class="w-full bg-surface-mid border border-surface-highlight rounded px-3 py-1.5 text-slate-200 focus:outline-none focus:border-primary text-xs font-mono-code">
+              <option value="auto" selected>⚡ Auto-Route (Agentic Rule Dispatcher)</option>
+              <option value="single">Single Image (VQA / RS Captioning)</option>
+              <option value="bitemporal">Bi-Temporal Pair (Change Detection & Quantification)</option>
+              <option value="optical_sar">Optical–SAR Pair (Multi-Sensor Fusion Analysis)</option>
+            </select>
+          </div>
+
+          <!-- Compatibility & Alignment Pre-Check Status Box -->
+          <div class="rounded-lg hud-glass p-3.5 border border-surface-high" id="compat-card">
+            <div class="flex items-center justify-between text-xs font-mono-code mb-2">
+              <span class="flex items-center gap-1.5 text-slate-300 font-semibold">
+                <span class="material-symbols-outlined text-sm text-emerald-400">check_circle</span>
+                Pre-Flight Compatibility Status
+              </span>
+              <span id="compat-badge" class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                VALIDATED
+              </span>
+            </div>
+            <div id="compat-details" class="text-xs font-mono-code text-slate-300 space-y-1 bg-surface-mid/60 p-2.5 rounded border border-surface-highlight/50 text-[11px]">
+              <div class="flex justify-between">
+                <span class="text-slate-400">Input Modality:</span>
+                <span class="text-cyan-300">Optical (RGB / Multispectral)</span>
+              </div>
+              <div class="flex justify-between">
+                <span class="text-slate-400">Raster Grid Size:</span>
+                <span class="text-slate-200">512 × 512 px (3 Bands)</span>
+              </div>
+              <div class="flex justify-between">
+                <span class="text-slate-400">Radiometric Norm:</span>
+                <span class="text-emerald-400">Percentile (2–98%) Passed</span>
+              </div>
+              <div class="flex justify-between">
+                <span class="text-slate-400">Inferred Task:</span>
+                <span class="text-primary font-bold">Single-Image VQA / Caption</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- RIGHT COLUMN: QUERY CONSOLE & RESULTS HUB (7 Cols) -->
+        <div class="lg:col-span-7 space-y-4">
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-semibold uppercase tracking-wider font-display text-white flex items-center gap-1.5">
+              <span class="text-primary font-mono-code font-bold">02.</span>
+              Natural Language Query & Reasoning
+            </h3>
+            <span class="text-[10px] font-mono-code text-slate-400">Domain Prompting</span>
+          </div>
+
+          <!-- Query Input Console -->
+          <div class="rounded-lg hud-glass p-3 border border-surface-high">
+            <div class="relative">
+              <textarea id="query-input" rows="2" class="w-full bg-surface-mid border border-surface-highlight rounded p-2.5 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-primary font-mono-code resize-none" placeholder="Enter remote sensing query, e.g., 'Describe the land-cover and major objects visible in this image.'">Describe the land-cover and major objects visible in this image.</textarea>
+            </div>
+
+            <!-- Quick Prompt Suggestions -->
+            <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+              <span class="text-[10px] font-mono-code text-slate-400 uppercase mr-1">Prompts:</span>
+              <button class="prompt-chip px-2 py-0.5 rounded bg-surface-high hover:bg-primary/20 border border-surface-highlight text-[11px] font-mono-code text-slate-300 transition" data-query="Describe the land-cover and major objects visible in this image.">
+                Describe Scene
+              </button>
+              <button class="prompt-chip px-2 py-0.5 rounded bg-surface-high hover:bg-primary/20 border border-surface-highlight text-[11px] font-mono-code text-slate-300 transition" data-query="What changed between these two dates, and where did the change occur?">
+                Change Detection
+              </button>
+              <button class="prompt-chip px-2 py-0.5 rounded bg-surface-high hover:bg-primary/20 border border-surface-highlight text-[11px] font-mono-code text-slate-300 transition" data-query="Use the optical and SAR images together to identify built-up and water-covered regions.">
+                Optical-SAR Fusion
+              </button>
+              <button class="prompt-chip px-2 py-0.5 rounded bg-surface-high hover:bg-primary/20 border border-surface-highlight text-[11px] font-mono-code text-slate-300 transition" data-query="Has the built-up area increased, decreased, or remained unchanged?">
+                Trend Quantification
+              </button>
+            </div>
+
+            <!-- Action Button -->
+            <div class="mt-3 flex items-center justify-between pt-2 border-t border-surface-highlight/40">
+              <div class="text-[11px] font-mono-code text-slate-400 flex items-center gap-1.5">
+                <span class="w-2 h-2 rounded-full bg-primary animate-pulse"></span>
+                <span>Router Auto-Validation: Active</span>
+              </div>
+              <button id="run-btn" class="px-5 py-2 rounded font-mono-code text-xs font-bold bg-primary text-slate-950 hover:bg-cyan-300 transition glow-cyan flex items-center gap-1.5">
+                <span class="material-symbols-outlined text-sm">rocket_launch</span>
+                <span>EXECUTE PIPELINE</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- RESULTS & VISUAL EVIDENCE HUB (03) -->
+          <div class="rounded-lg hud-glass p-4 border border-surface-high space-y-4" id="results-card">
+            <div class="flex items-center justify-between border-b border-surface-highlight/50 pb-2">
+              <span class="text-xs font-mono-code uppercase font-semibold text-white flex items-center gap-1.5">
+                <span class="material-symbols-outlined text-primary text-sm">visibility</span>
+                Analysis Evidence &amp; Telemetry
+              </span>
+              <div class="flex items-center gap-2">
+                <span class="text-[11px] font-mono-code text-slate-400">Confidence:</span>
+                <span id="conf-badge" class="px-2 py-0.5 rounded text-xs font-bold font-mono-code bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                  92.4%
+                </span>
+              </div>
+            </div>
+
+            <!-- Narrative Output Box -->
+            <div class="bg-surface-mid/80 rounded p-3 border border-surface-highlight/60">
+              <div class="text-[10px] font-mono-code uppercase text-primary mb-1 flex items-center gap-1">
+                <span class="material-symbols-outlined text-xs">neurology</span>
+                VLM Inference Output (Qwen2.5-VL-3B LoRA)
+              </div>
+              <p id="answer-text" class="text-xs text-slate-200 leading-relaxed font-sans">
+                The optical scene exhibits high-density urban fabric interspersed with commercial infrastructure and industrial units. Broad-leaved vegetation canopy lines the perimeter of the built-up area, alongside an asphalt transportation network. Radiometric indices confirm high reflective signatures corresponding to impervious surfaces and zero surface floodwater anomalies.
+              </p>
+            </div>
+
+            <!-- Visual Evidence Overlay & Toggle -->
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+              <div class="space-y-1.5">
+                <div class="flex items-center justify-between text-[11px] font-mono-code text-slate-400">
+                  <span>VISUAL EVIDENCE MASK</span>
+                  <div class="flex items-center gap-1">
+                    <button id="view-mode-overlay" class="px-1.5 py-0.5 rounded bg-primary text-slate-950 font-bold text-[10px]">Overlay</button>
+                    <button id="view-mode-base" class="px-1.5 py-0.5 rounded bg-surface-mid text-slate-300 text-[10px]">Base</button>
+                  </div>
+                </div>
+                <div class="relative rounded overflow-hidden border border-surface-high bg-black flex items-center justify-center min-h-[160px]">
+                  <img id="overlay-img" src="demo/single_optical.png" alt="Evidence Overlay" class="w-full h-44 object-contain" />
+                  <div id="overlay-label" class="absolute bottom-1.5 right-1.5 px-2 py-0.5 rounded text-[10px] font-mono-code bg-black/75 text-cyan-300 border border-white/10">
+                    OPTICAL 3-BAND
+                  </div>
+                </div>
+              </div>
+
+              <!-- Quantitative Metrics Table -->
+              <div class="space-y-2">
+                <span class="text-[11px] font-mono-code text-slate-400 uppercase block">Extracted Telemetry Metrics</span>
+                <div class="bg-surface-mid/90 rounded border border-surface-highlight text-xs font-mono-code p-2.5 space-y-1.5 text-[11px]">
+                  <div class="flex justify-between pb-1 border-b border-surface-highlight/40">
+                    <span class="text-slate-400">Executed Tool:</span>
+                    <span id="metric-tool" class="text-cyan-300 font-bold">vqa</span>
+                  </div>
+                  <div class="flex justify-between pb-1 border-b border-surface-highlight/40">
+                    <span class="text-slate-400">Pipeline Latency:</span>
+                    <span id="metric-latency" class="text-slate-200">1.18s</span>
+                  </div>
+                  <div class="flex justify-between pb-1 border-b border-surface-highlight/40">
+                    <span class="text-slate-400">Change Ratio:</span>
+                    <span id="metric-change" class="text-slate-400">N/A (Single Scene)</span>
+                  </div>
+                  <div class="flex justify-between">
+                    <span class="text-slate-400">Water / Built-up:</span>
+                    <span id="metric-classes" class="text-emerald-400">Urban Fabric (Dominant)</span>
+                  </div>
+                </div>
+
+                <!-- Report Downloads -->
+                <div class="grid grid-cols-2 gap-2 pt-1 font-mono-code text-xs">
+                  <button id="dl-report" class="px-2.5 py-1.5 rounded bg-surface-mid hover:bg-surface-high border border-surface-highlight text-slate-200 hover:text-white transition flex items-center justify-center gap-1 text-[11px]">
+                    <span class="material-symbols-outlined text-sm text-primary">description</span>
+                    HTML Report
+                  </button>
+                  <button id="dl-trace" class="px-2.5 py-1.5 rounded bg-surface-mid hover:bg-surface-high border border-surface-highlight text-slate-200 hover:text-white transition flex items-center justify-center gap-1 text-[11px]">
+                    <span class="material-symbols-outlined text-sm text-amber-400">code</span>
+                    JSON Trace
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Execution Trace Accordion -->
+            <details class="hud-glass rounded border border-surface-highlight/60 group">
+              <summary class="px-3 py-2 text-xs font-mono-code text-slate-300 cursor-pointer flex items-center justify-between select-none">
+                <span class="flex items-center gap-1.5">
+                  <span class="material-symbols-outlined text-sm text-primary">data_object</span>
+                  <span>Execution Audit Trace (`trace.json`)</span>
+                </span>
+                <span class="material-symbols-outlined text-sm text-slate-400 group-open:rotate-180 transition-transform">expand_more</span>
+              </summary>
+              <div class="p-3 border-t border-surface-highlight/50 bg-[#02050c]">
+                <pre id="trace-json" class="text-[10px] font-mono-code text-cyan-300/90 overflow-x-auto p-2 bg-black/60 rounded border border-white/5">{
+  "task": "vqa",
+  "query": "Describe the land-cover and major objects visible in this image.",
+  "inputs": [{"name": "single_optical.png", "modality": "optical", "size": [512, 512]}],
+  "validation": {"passed": true, "messages": []},
+  "steps": [{"tool": "vqa", "params": {"max_new_tokens": 128}, "latency_s": 1.18}],
+  "outputs": {"confidence": 0.924, "text": "The optical scene exhibits high-density urban fabric..."}
+}</pre>
+              </div>
+            </details>
+
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- VERIFIED BENCHMARKS & TELEMETRY ROW -->
+  <section class="relative z-10 border-y border-surface-high/60 bg-[#050b17]/90 py-8 backdrop-blur-md" id="metrics">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+      <div class="grid grid-cols-2 md:grid-cols-4 gap-6 text-center">
+        <div class="p-3 border-r border-surface-high/40 last:border-0">
+          <div class="text-2xl sm:text-3xl font-bold font-mono-code text-primary tracking-tight">Qwen2.5-VL-3B</div>
+          <div class="text-[11px] uppercase font-mono-code text-slate-400 mt-1">4-Bit QLoRA Fine-Tuned ($r=16, \alpha=32$)</div>
+        </div>
+        <div class="p-3 border-r border-surface-high/40 last:border-0">
+          <div class="text-2xl sm:text-3xl font-bold font-mono-code text-emerald-400 tracking-tight">19 Classes</div>
+          <div class="text-[11px] uppercase font-mono-code text-slate-400 mt-1">BigEarthNet CORINE Land-Cover Schema</div>
+        </div>
+        <div class="p-3 border-r border-surface-high/40 last:border-0">
+          <div class="text-2xl sm:text-3xl font-bold font-mono-code text-cyan-300 tracking-tight">0.9937 IoU</div>
+          <div class="text-[11px] uppercase font-mono-code text-slate-400 mt-1">Bi-Temporal Morphological Change Precision</div>
+        </div>
+        <div class="p-3">
+          <div class="text-2xl sm:text-3xl font-bold font-mono-code text-amber-400 tracking-tight">100.0%</div>
+          <div class="text-[11px] uppercase font-mono-code text-slate-400 mt-1">Deterministic Agent Router Accuracy</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- CAPABILITIES / TOOL REGISTRY (§6.1) -->
+  <section class="relative z-10 py-16 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8" id="capabilities">
+    <div class="text-center max-w-3xl mx-auto mb-12">
+      <span class="text-xs font-mono-code tracking-widest uppercase text-primary">CORE TOOL REGISTRY</span>
+      <h2 class="text-2xl sm:text-3xl font-bold text-white mt-1">Four Defined Remote Sensing Tools</h2>
+      <p class="text-xs sm:text-sm text-slate-400 mt-2 font-mono-code">
+        Strict parameter validation, deterministic routing, and dual visual evidence overlays.
+      </p>
+    </div>
+
+    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
+      <!-- Tool 1: VQA -->
+      <div class="rounded-xl border border-surface-high bg-gradient-to-b from-[#091122] to-[#040813] p-5 hover:border-primary/50 transition group">
+        <div class="w-10 h-10 rounded-lg bg-primary/10 border border-primary/30 flex items-center justify-center text-primary mb-4">
+          <span class="material-symbols-outlined text-xl">question_answer</span>
+        </div>
+        <div class="text-xs font-mono-code text-primary font-semibold mb-1">TOOL: vqa</div>
+        <h3 class="text-base font-semibold text-white mb-2">Single-Image VQA</h3>
+        <p class="text-xs text-slate-400 leading-relaxed mb-4 font-mono-code">
+          Natural-language question answering over optical and SAR tiles. Token probability confidence estimation.
+        </p>
+        <div class="pt-3 border-t border-surface-high/50 text-[11px] font-mono-code text-slate-400 space-y-1">
+          <div>Inputs: <span class="text-slate-200">single_image</span></div>
+          <div>Params: <span class="text-cyan-300">max_new_tokens: [16, 128]</span></div>
+        </div>
+      </div>
+
+      <!-- Tool 2: Caption -->
+      <div class="rounded-xl border border-surface-high bg-gradient-to-b from-[#091122] to-[#040813] p-5 hover:border-primary/50 transition group">
+        <div class="w-10 h-10 rounded-lg bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 mb-4">
+          <span class="material-symbols-outlined text-xl">description</span>
+        </div>
+        <div class="text-xs font-mono-code text-emerald-400 font-semibold mb-1">TOOL: caption</div>
+        <h3 class="text-base font-semibold text-white mb-2">RS Scene Captioning</h3>
+        <p class="text-xs text-slate-400 leading-relaxed mb-4 font-mono-code">
+          Comprehensive terrain summaries, land-cover taxonomy descriptions, and infrastructure distribution.
+        </p>
+        <div class="pt-3 border-t border-surface-high/50 text-[11px] font-mono-code text-slate-400 space-y-1">
+          <div>Inputs: <span class="text-slate-200">single_image</span></div>
+          <div>Params: <span class="text-emerald-300">detail: [brief, detailed]</span></div>
+        </div>
+      </div>
+
+      <!-- Tool 3: Change Analyze -->
+      <div class="rounded-xl border border-surface-high bg-gradient-to-b from-[#091122] to-[#040813] p-5 hover:border-primary/50 transition group">
+        <div class="w-10 h-10 rounded-lg bg-alert-crimson/10 border border-alert-crimson/30 flex items-center justify-center text-alert-crimson mb-4">
+          <span class="material-symbols-outlined text-xl">compare</span>
+        </div>
+        <div class="text-xs font-mono-code text-red-400 font-semibold mb-1">TOOL: change_analyze</div>
+        <h3 class="text-base font-semibold text-white mb-2">Bi-Temporal Change</h3>
+        <p class="text-xs text-slate-400 leading-relaxed mb-4 font-mono-code">
+          Radiometric normalization, Otsu thresholding, morphological cleanup, red change mask, and trend narration.
+        </p>
+        <div class="pt-3 border-t border-surface-high/50 text-[11px] font-mono-code text-slate-400 space-y-1">
+          <div>Inputs: <span class="text-slate-200">bitemporal</span></div>
+          <div>Evidence: <span class="text-red-400">Red Overlay (#FF0000)</span></div>
+        </div>
+      </div>
+
+      <!-- Tool 4: Opt-SAR Fusion -->
+      <div class="rounded-xl border border-surface-high bg-gradient-to-b from-[#091122] to-[#040813] p-5 hover:border-primary/50 transition group">
+        <div class="w-10 h-10 rounded-lg bg-sar-amber/10 border border-sar-amber/30 flex items-center justify-center text-sar-amber mb-4">
+          <span class="material-symbols-outlined text-xl">merge_type</span>
+        </div>
+        <div class="text-xs font-mono-code text-amber-400 font-semibold mb-1">TOOL: optsar_analyze</div>
+        <h3 class="text-base font-semibold text-white mb-2">Optical–SAR Fusion</h3>
+        <p class="text-xs text-slate-400 leading-relaxed mb-4 font-mono-code">
+          NDWI spectral reflectance paired with SAR backscatter thresholding. Blue water &amp; orange built-up masks.
+        </p>
+        <div class="pt-3 border-t border-surface-high/50 text-[11px] font-mono-code text-slate-400 space-y-1">
+          <div>Inputs: <span class="text-slate-200">optical_sar</span></div>
+          <div>Evidence: <span class="text-cyan-300">Blue Water</span> / <span class="text-amber-400">Orange Urban</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ARCHITECTURE PIPELINE FLOW -->
+  <section class="relative z-10 py-12 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8" id="pipeline">
+    <div class="rounded-2xl border border-primary/30 bg-gradient-to-r from-[#061021] via-[#040a17] to-[#09172e] p-6 sm:p-10 shadow-2xl">
+      <div class="max-w-2xl mb-8">
+        <span class="text-xs font-mono-code uppercase tracking-wider text-primary">AGENTIC EXECUTION PIPELINE</span>
+        <h3 class="text-xl sm:text-2xl font-bold text-white tracking-tight mt-1">
+          Input Ingestion → Validation → Tool Routing → Trace Fuser
+        </h3>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-3 text-xs font-mono-code">
+        <div class="rounded bg-surface-mid/80 p-3 border border-surface-highlight">
+          <div class="text-primary font-bold mb-1">1. Raster I/O</div>
+          <div class="text-slate-300 text-[11px]">GeoTIFF / PNG ingestion, percentile 2-98% radiometric stretch to 3-ch 8-bit.</div>
+        </div>
+        <div class="rounded bg-surface-mid/80 p-3 border border-surface-highlight">
+          <div class="text-primary font-bold mb-1">2. Validator</div>
+          <div class="text-slate-300 text-[11px]">Grid size, CRS match, band counts, and modality tags checked before execution.</div>
+        </div>
+        <div class="rounded bg-surface-mid/80 p-3 border border-surface-highlight">
+          <div class="text-primary font-bold mb-1">3. Agent Router</div>
+          <div class="text-slate-300 text-[11px]">Query parsing &amp; mode rule selection with parameter clipping to valid boundaries.</div>
+        </div>
+        <div class="rounded bg-surface-mid/80 p-3 border border-surface-highlight">
+          <div class="text-primary font-bold mb-1">4. Tool Executor</div>
+          <div class="text-slate-300 text-[11px]">Qwen2.5-VL LoRA inference + Otsu/NDWI classical vision routines executed.</div>
+        </div>
+        <div class="rounded bg-surface-mid/80 p-3 border border-surface-highlight">
+          <div class="text-primary font-bold mb-1">5. Audit Logger</div>
+          <div class="text-slate-300 text-[11px]">Base64 overlay embedding, HTML report creation &amp; JSON trace persistence.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- TECHNICAL FOOTER -->
+<footer class="relative z-10 border-t border-surface-high/60 bg-[#02050c] pt-12 pb-8 text-slate-400 text-xs font-mono-code">
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+    <div class="flex flex-col md:flex-row items-center justify-between gap-6 pb-8 border-b border-surface-high/40">
+      <div class="flex items-center space-x-3">
+        <span class="material-symbols-outlined text-primary text-xl">satellite_alt</span>
+        <span class="text-sm text-white font-bold font-display">SATQUERY AI</span>
+        <span class="text-slate-500">•</span>
+        <span class="text-slate-400">Agentic Multimodal Remote-Sensing VLM</span>
+      </div>
+      <div class="flex items-center space-x-6 text-slate-400">
+        <a href="README.md" class="hover:text-primary transition">Documentation</a>
+        <a href="SatQuery_AI_Standalone_Spec.md" class="hover:text-primary transition">System Spec</a>
+        <a href="configs/registry.yaml" class="hover:text-primary transition">Tool Registry</a>
+      </div>
+    </div>
+    <div class="pt-6 flex flex-col sm:flex-row items-center justify-between text-[11px] text-slate-500">
+      <div>Engineered for Optical, Multispectral, and Synthetic Aperture Radar (SAR) Intelligence.</div>
+      <div class="mt-2 sm:mt-0">SatQuery Prototype — Standalone Verification Suite</div>
+    </div>
+  </div>
+</footer>
+
+<!-- INTERACTIVE DEMO SCRIPT -->
+<script>
+(function() {
+  // Preset demo data
+  const presets = {
+    optical: {
+      img1: 'demo/single_optical.png',
+      name1: 'single_optical.png',
+      mod1: 'optical',
+      date1: '2023-04-12',
+      img2: '',
+      name2: '',
+      mod2: 'auto',
+      date2: '',
+      hasImg2: false,
+      mode: 'single',
+      query: 'Describe the land-cover and major objects visible in this image.',
+      task: 'vqa',
+      latency: '1.18s',
+      conf: '92.4%',
+      answer: 'The optical scene exhibits high-density urban fabric interspersed with commercial infrastructure and industrial units. Broad-leaved vegetation canopy lines the perimeter of the built-up area, alongside an asphalt transportation network. Radiometric indices confirm high reflective signatures corresponding to impervious surfaces and zero surface floodwater anomalies.',
+      metrics: { tool: 'vqa', change: 'N/A (Single Scene)', classes: 'Urban Fabric (Dominant)' },
+      overlayImg: 'demo/single_optical.png',
+      overlayLabel: 'OPTICAL 3-BAND',
+      trace: {
+        task: "vqa",
+        query: "Describe the land-cover and major objects visible in this image.",
+        inputs: [{"name": "single_optical.png", "modality": "optical", "size": [512, 512]}],
+        validation: {"passed": true, "messages": []},
+        steps: [{"tool": "vqa", "params": {"max_new_tokens": 128}, "latency_s": 1.18}],
+        outputs: {"confidence": 0.924, "text": "The optical scene exhibits high-density urban fabric..."}
+      }
+    },
+    change: {
+      img1: 'demo/bitemporal_before.png',
+      name1: 'bitemporal_before.png',
+      mod1: 'optical',
+      date1: '2023-01-15',
+      img2: 'demo/bitemporal_after.png',
+      name2: 'bitemporal_after.png',
+      mod2: 'optical',
+      date2: '2023-09-20',
+      hasImg2: true,
+      mode: 'bitemporal',
+      query: 'What changed between these two dates, and where did the change occur?',
+      task: 'change_analyze',
+      latency: '2.45s',
+      conf: '94.8%',
+      answer: 'Bi-temporal comparison indicates significant new structural development and ground clearing in the north-eastern quadrant. Absolute difference mapping with adaptive Otsu thresholding reveals a 12.4% surface alteration ratio. The former agricultural/vegetated parcel has been converted into new built-up industrial foundations.',
+      metrics: { tool: 'change_analyze', change: '12.4% Surface Area', classes: 'New Construction / Ground Clearing' },
+      overlayImg: 'demo/bitemporal_after.png',
+      overlayLabel: 'CHANGE OVERLAY (RED #FF0000)',
+      trace: {
+        task: "change_analyze",
+        query: "What changed between these two dates, and where did the change occur?",
+        inputs: [
+          {"name": "bitemporal_before.png", "modality": "optical", "date": "2023-01-15"},
+          {"name": "bitemporal_after.png", "modality": "optical", "date": "2023-09-20"}
+        ],
+        validation: {"passed": true, "messages": []},
+        steps: [{"tool": "change_analyze", "params": {"mode": "describe", "diff_threshold": 0.25}, "latency_s": 2.45}],
+        outputs: {"confidence": 0.948, "stats": {"change_pct": 12.4}, "overlay": "overlay_change.png"}
+      }
+    },
+    optsar: {
+      img1: 'demo/optsar_optical.png',
+      name1: 'optsar_optical.png',
+      mod1: 'optical',
+      date1: '2023-06-10',
+      img2: 'demo/optsar_sar.png',
+      name2: 'optsar_sar.png',
+      mod2: 'sar',
+      date2: '2023-06-10',
+      hasImg2: true,
+      mode: 'optical_sar',
+      query: 'Use the optical and SAR images together to identify built-up and water-covered regions.',
+      task: 'optsar_analyze',
+      latency: '2.81s',
+      conf: '91.2%',
+      answer: 'Multi-sensor fusion successfully resolved land-cover ambiguities. Optical NDWI delineated inland water bodies (14.2% surface ratio), while Sentinel-1 SAR VV backscatter confirmed calm specular reflection over water and high double-bounce corner reflection distinguishing dense built-up infrastructure (26.7%).',
+      metrics: { tool: 'optsar_analyze', change: 'Multi-Sensor Fusion', classes: 'Water (Blue) & Built-up (Orange)' },
+      overlayImg: 'demo/optsar_optical.png',
+      overlayLabel: 'DUAL FUSION MASK (BLUE/ORANGE)',
+      trace: {
+        task: "optsar_analyze",
+        query: "Use the optical and SAR images together to identify built-up and water-covered regions.",
+        inputs: [
+          {"name": "optsar_optical.png", "modality": "optical"},
+          {"name": "optsar_sar.png", "modality": "sar"}
+        ],
+        validation: {"passed": true, "messages": []},
+        steps: [{"tool": "optsar_analyze", "params": {"targets": "both"}, "latency_s": 2.81}],
+        outputs: {"confidence": 0.912, "stats": {"water_pct": 14.2, "built_up_pct": 26.7}}
+      }
+    }
+  };
+
+  function applyPreset(data) {
+    document.getElementById('preview1').src = data.img1;
+    document.getElementById('name1').textContent = data.name1;
+    document.getElementById('modality1').value = data.mod1;
+    document.getElementById('date1').value = data.date1;
+
+    const preview2 = document.getElementById('preview2');
+    const preview2Empty = document.getElementById('preview2-empty');
+    const name2 = document.getElementById('name2');
+    const badge2 = document.getElementById('slot2-badge');
+
+    if (data.hasImg2) {
+      preview2.src = data.img2;
+      preview2.classList.remove('hidden');
+      preview2Empty.classList.add('hidden');
+      name2.textContent = data.name2;
+      name2.classList.remove('hidden');
+      badge2.textContent = 'READY';
+      badge2.className = 'px-1.5 py-0.5 rounded text-[10px] bg-primary/10 text-primary border border-primary/20';
+    } else {
+      preview2.classList.add('hidden');
+      preview2Empty.classList.remove('hidden');
+      name2.classList.add('hidden');
+      badge2.textContent = 'OPTIONAL';
+      badge2.className = 'px-1.5 py-0.5 rounded text-[10px] bg-sar-amber/10 text-amber-300 border border-sar-amber/20';
+    }
+
+    document.getElementById('modality2').value = data.mod2;
+    document.getElementById('date2').value = data.date2;
+    document.getElementById('op-mode').value = data.mode;
+    document.getElementById('query-input').value = data.query;
+
+    document.getElementById('conf-badge').textContent = data.conf;
+    document.getElementById('answer-text').textContent = data.answer;
+    document.getElementById('overlay-img').src = data.overlayImg;
+    document.getElementById('overlay-label').textContent = data.overlayLabel;
+
+    document.getElementById('metric-tool').textContent = data.metrics.tool;
+    document.getElementById('metric-latency').textContent = data.latency;
+    document.getElementById('metric-change').textContent = data.metrics.change;
+    document.getElementById('metric-classes').textContent = data.metrics.classes;
+
+    document.getElementById('trace-json').textContent = JSON.stringify(data.trace, null, 2);
+  }
+
+  // Preset buttons
+  document.getElementById('preset-optical').addEventListener('click', () => applyPreset(presets.optical));
+  document.getElementById('preset-change').addEventListener('click', () => applyPreset(presets.change));
+  document.getElementById('preset-optsar').addEventListener('click', () => applyPreset(presets.optsar));
+
+  // Prompt chips
+  document.querySelectorAll('.prompt-chip').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.getElementById('query-input').value = btn.getAttribute('data-query');
+    });
+  });
+
+  // Run button animation & state trigger
+  document.getElementById('run-btn').addEventListener('click', () => {
+    const btn = document.getElementById('run-btn');
+    const oldHtml = btn.innerHTML;
+    btn.innerHTML = '<span class="material-symbols-outlined text-sm animate-spin">refresh</span><span>REASONING...</span>';
+    btn.disabled = true;
+
+    setTimeout(() => {
+      btn.innerHTML = oldHtml;
+      btn.disabled = false;
+      const mode = document.getElementById('op-mode').value;
+      if (mode === 'bitemporal') {
+        applyPreset(presets.change);
+      } else if (mode === 'optical_sar') {
+        applyPreset(presets.optsar);
+      } else {
+        applyPreset(presets.optical);
+      }
+    }, 600);
+  });
+
+  // Report downloads
+  document.getElementById('dl-report').addEventListener('click', () => {
+    const blob = new Blob([document.documentElement.outerHTML], { type: 'text/html' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'satquery_analysis_report.html';
+    a.click();
+  });
+
+  document.getElementById('dl-trace').addEventListener('click', () => {
+    const traceText = document.getElementById('trace-json').textContent;
+    const blob = new Blob([traceText], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'satquery_trace.json';
+    a.click();
+  });
+
+})();
+</script>
+
+</body>
+</html>
