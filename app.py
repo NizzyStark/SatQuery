@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import html
+import inspect
 import json
 import logging
 import os
@@ -82,28 +84,51 @@ EXAMPLE_QUERIES = [
 ]
 
 
+def _extract_file_path(file_obj: Any) -> str | None:
+    """Normalize Gradio 4/5/6 file inputs (str, Path, FileData dict, or file object) to a path string."""
+    if file_obj is None:
+        return None
+    if isinstance(file_obj, (str, Path)):
+        s = str(file_obj).strip()
+        return s or None
+    if isinstance(file_obj, dict):
+        for key in ("path", "name"):
+            val = file_obj.get(key)
+            if isinstance(val, (str, Path)) and str(val).strip():
+                return str(val).strip()
+        return None
+    for attr in ("path", "name"):
+        val = getattr(file_obj, attr, None)
+        if isinstance(val, (str, Path)) and str(val).strip():
+            return str(val).strip()
+    return None
+
+
 def check_compatibility(
-    file1: str | None,
-    file2: str | None,
+    file1: Any,
+    file2: Any,
     mode: str = "auto",
     modality1: str = "auto",
     modality2: str = "auto",
 ) -> str:
     """Perform instant compatibility pre-check on uploaded imagery."""
-    if not file1 and not file2:
+    p1 = _extract_file_path(file1)
+    p2 = _extract_file_path(file2)
+    if not p1 and not p2:
         return "Upload at least one satellite/aerial image to perform a compatibility check."
 
-    files = [f for f in (file1, file2) if f]
-    mod_tags = [
+    files = [f for f in (p1, p2) if f]
+    raw_mod_tags = [
         modality1 if modality1 and modality1 != "auto" else None,
         modality2 if modality2 and modality2 != "auto" else None,
     ]
+    active_mod_tags = [t for f, t in zip((p1, p2), raw_mod_tags) if f]
     safe_mode = (mode or "auto").lower().replace("-", "_")
 
     try:
         images: list[dict[str, Any]] = []
         for i, f_path in enumerate(files):
-            tag = mod_tags[i] if i < len(mod_tags) else None
+            tag = active_mod_tags[i] if i < len(active_mod_tags) else None
             img_dict = load_image(f_path, modality=tag)
             images.append(img_dict)
 
@@ -111,35 +136,35 @@ def check_compatibility(
 
         status = "PASSED" if val_result["passed"] else "FAILED"
         status_color = "#16a34a" if val_result["passed"] else "#dc2626"
-        inferred_mode = val_result.get("inferred_mode", mode)
+        inferred_mode = html.escape(str(val_result.get("inferred_mode", mode)))
 
         lines = [
-            f"<div style='border-left: 4px solid {status_color}; padding: 0.5rem 1rem; background: #f8fafc; border-radius: 4px;'>",
+            f"<div style='border-left: 4px solid {status_color}; padding: 0.5rem 1rem; background: #f8fafc; color: #0f172a; border-radius: 4px;'>",
             f"<h4 style='margin: 0; color: {status_color};'>Compatibility Pre-Check: {status} (Mode: {inferred_mode})</h4>",
-            "<ul style='margin: 0.5rem 0 0 0; padding-left: 1.25rem; font-size: 0.875rem;'>",
+            "<ul style='margin: 0.5rem 0 0 0; padding-left: 1.25rem; font-size: 0.875rem; color: #1e293b;'>",
         ]
 
         for img in images:
-            p_name = Path(img.get("path", "file")).name
-            mod = img.get("modality", "unknown")
-            size = img.get("meta", {}).get("size", "N/A")
-            bands = img.get("meta", {}).get("bands", "N/A")
+            p_name = html.escape(Path(img.get("path", "file")).name)
+            mod = html.escape(str(img.get("modality", "unknown")))
+            size = html.escape(str(img.get("meta", {}).get("size", "N/A")))
+            bands = html.escape(str(img.get("meta", {}).get("bands", "N/A")))
             lines.append(f"<li><strong>{p_name}</strong>: Modality <code>{mod}</code>, {bands} bands, size {size}</li>")
 
         for msg in val_result.get("messages", []):
-            lines.append(f"<li>{msg}</li>")
+            lines.append(f"<li>{html.escape(str(msg))}</li>")
 
         lines.append("</ul></div>")
         return "".join(lines)
 
     except Exception as e:
-        return f"<div style='color: #dc2626;'>Error reading file: {str(e)}</div>"
+        return f"<div style='color: #dc2626;'>Error reading file: {html.escape(str(e))}</div>"
 
 
 def analyze_query(
     query: str | None,
-    file1: str | None,
-    file2: str | None,
+    file1: Any,
+    file2: Any,
     mode: str | None = "auto",
     modality1: str | None = "auto",
     modality2: str | None = "auto",
@@ -158,7 +183,9 @@ def analyze_query(
             None,
         )
 
-    files = [f for f in (file1, file2) if f]
+    p1 = _extract_file_path(file1)
+    p2 = _extract_file_path(file2)
+    files = [f for f in (p1, p2) if f]
     if not files:
         return (
             "Please upload at least one image file.",
@@ -171,107 +198,142 @@ def analyze_query(
 
     out_dir = Path(tempfile.mkdtemp(prefix="satquery_ui_"))
     _register_temp_dir(out_dir)
-    agent = get_agent()
 
-    # Load images with tags
-    mod_tags = [
-        modality1 if modality1 and modality1 != "auto" else None,
-        modality2 if modality2 and modality2 != "auto" else None,
-    ]
-    raw_dates = [(date1 or "").strip(), (date2 or "").strip()]
-    active_dates = [d for f, d in zip((file1, file2), raw_dates) if f]
-    image_dicts: list[dict[str, Any]] = []
-    for i, f_path in enumerate(files):
-        tag = mod_tags[i] if i < len(mod_tags) else None
-        img_dict = load_image(f_path, modality=tag)
-        image_dicts.append(img_dict)
+    try:
+        agent = get_agent()
 
-    clean_mode = (mode or "auto").lower().replace("-", "_")
+        # Load images with per-slot tags aligned to active uploads
+        raw_mod_tags = [
+            modality1 if modality1 and modality1 != "auto" else None,
+            modality2 if modality2 and modality2 != "auto" else None,
+        ]
+        active_mod_tags = [t for f, t in zip((p1, p2), raw_mod_tags) if f]
+        raw_dates = [(date1 or "").strip(), (date2 or "").strip()]
+        active_dates = [d for f, d in zip((p1, p2), raw_dates) if f]
 
-    # Run agent with optional acquisition dates
-    run_kwargs: dict[str, Any] = {
-        "query": query_str,
-        "images": image_dicts,
-        "mode": clean_mode,
-        "output_dir": out_dir,
-    }
-    if any(active_dates):
-        run_kwargs["dates"] = active_dates
+        image_dicts: list[dict[str, Any]] = []
+        for i, f_path in enumerate(files):
+            tag = active_mod_tags[i] if i < len(active_mod_tags) else None
+            img_dict = load_image(f_path, modality=tag)
+            image_dicts.append(img_dict)
 
-    result = agent.run(**run_kwargs)
+        clean_mode = (mode or "auto").lower().replace("-", "_")
 
-    answer_text = result.get("text", "")
-    confidence = float(result.get("confidence", 0.0))
-    overlay_path = result.get("overlay")
+        # Run agent with optional acquisition dates
+        run_kwargs: dict[str, Any] = {
+            "query": query_str,
+            "images": image_dicts,
+            "mode": clean_mode,
+            "output_dir": out_dir,
+        }
+        if any(active_dates):
+            run_kwargs["dates"] = active_dates
 
-    overlay_img: Image.Image | None = None
-    if overlay_path and Path(overlay_path).exists():
-        try:
-            with Image.open(overlay_path) as im:
-                overlay_img = im.copy()
-        except Exception:
-            overlay_img = None
-    elif image_dicts:
-        # Single-image tools (VQA / caption) have no computed mask; show the rendered input image
-        try:
-            overlay_img = render_for_vlm(image_dicts[0])
-        except Exception:
-            overlay_img = None
+        result = agent.run(**run_kwargs)
 
-    trace = result.get("trace", {})
-    outputs_meta = trace.get("outputs", {})
-    stats = result.get("stats", {})
-    vlm_backend = outputs_meta.get("vlm_backend") or stats.get("vlm_backend") or "unknown"
-    is_mock = bool(outputs_meta.get("mock") or stats.get("vlm_mock"))
+        answer_text = result.get("text", "")
+        confidence = float(result.get("confidence", 0.0))
+        overlay_path = result.get("overlay")
 
-    if is_mock:
-        answer_text = (
-            "> **Warning — Simulated Mock VLM Mode:** Outputs are placeholders "
-            "(`SATQUERY_MOCK_VLM=1`). Run Ollama (`ollama pull qwen2.5vl:3b`) for real local inference.\n\n"
-            + answer_text
+        overlay_img: Image.Image | None = None
+        preview_path: Path | None = None
+        if overlay_path and Path(overlay_path).exists():
+            try:
+                with Image.open(overlay_path) as im:
+                    overlay_img = im.copy()
+            except Exception:
+                overlay_img = None
+        elif image_dicts:
+            # Single-image tools (VQA / caption) have no computed mask; show the rendered input image
+            try:
+                overlay_img = render_for_vlm(image_dicts[0])
+                preview_path = out_dir / "input_preview.png"
+                overlay_img.save(str(preview_path))
+            except Exception:
+                overlay_img = None
+                preview_path = None
+
+        trace = result.get("trace", {})
+        outputs_meta = trace.get("outputs", {})
+        stats = result.get("stats", {})
+        vlm_backend = outputs_meta.get("vlm_backend") or stats.get("vlm_backend") or "unknown"
+        is_mock = bool(outputs_meta.get("mock") or stats.get("vlm_mock"))
+
+        if is_mock:
+            answer_text = (
+                "> **Warning — Simulated Mock VLM Mode:** Outputs are placeholders "
+                "(`SATQUERY_MOCK_VLM=1`). Run Ollama (`ollama pull qwen2.5vl:3b`) for real local inference.\n\n"
+                + answer_text
+            )
+
+        summary_lines = [
+            f"**Selected Task:** `{trace.get('task', 'N/A')}`",
+            f"**VLM Backend:** `{vlm_backend}`{' *(mock)*' if is_mock else ''}",
+            f"**Latency:** `{trace.get('latency_s', 0.0)}s`",
+            f"**Validation:** `{'Passed' if trace.get('validation', {}).get('passed') else 'Failed'}`",
+        ]
+        if stats:
+            summary_lines.append("**Extracted Metrics:**")
+            for k, v in stats.items():
+                if isinstance(v, (int, float, str, bool)):
+                    summary_lines.append(f"- {k}: `{v}`")
+
+        summary_text = "\n\n".join(summary_lines)
+
+        # Export report & trace files for download
+        report_html_path = out_dir / "satquery_report.html"
+        generate_html_report(trace, report_html_path, preview_image_path=preview_path)
+
+        trace_json_path = out_dir / "trace.json"
+        export_json_trace(trace, trace_json_path)
+
+        return (
+            answer_text,
+            overlay_img,
+            confidence,
+            summary_text,
+            str(report_html_path),
+            str(trace_json_path),
+        )
+    except Exception as exc:
+        logger.exception("Error in analyze_query: %s", exc)
+        return (
+            f"Error running analysis: {exc}",
+            None,
+            0.0,
+            f"**Error:** `{exc}`",
+            None,
+            None,
         )
 
-    summary_lines = [
-        f"**Selected Task:** `{trace.get('task', 'N/A')}`",
-        f"**VLM Backend:** `{vlm_backend}`{' *(mock)*' if is_mock else ''}",
-        f"**Latency:** `{trace.get('latency_s', 0.0)}s`",
-        f"**Validation:** `{'Passed' if trace.get('validation', {}).get('passed') else 'Failed'}`",
-    ]
-    if stats:
-        summary_lines.append("**Extracted Metrics:**")
-        for k, v in stats.items():
-            if isinstance(v, (int, float, str, bool)):
-                summary_lines.append(f"- {k}: `{v}`")
 
-    summary_text = "\n\n".join(summary_lines)
+def get_theme():
+    """Return the Gradio UI theme used by SatQuery AI."""
+    import gradio as gr
 
-    # Export report & trace files for download
-    report_html_path = out_dir / "satquery_report.html"
-    generate_html_report(trace, report_html_path)
-
-    trace_json_path = out_dir / "trace.json"
-    export_json_trace(trace, trace_json_path)
-
-    return (
-        answer_text,
-        overlay_img,
-        confidence,
-        summary_text,
-        str(report_html_path),
-        str(trace_json_path),
+    return gr.themes.Soft(
+        primary_hue="blue",
+        secondary_hue="slate",
     )
+
+
+def _theme_in_launch(gr_module: Any) -> bool:
+    """Return True on Gradio 6+, where `theme` belongs on `launch()` rather than `Blocks()`."""
+    try:
+        return "theme" in inspect.signature(gr_module.Blocks.launch).parameters
+    except (TypeError, ValueError, AttributeError):
+        return False
 
 
 def build_app():
     """Construct Gradio Interface."""
     import gradio as gr
 
-    custom_theme = gr.themes.Soft(
-        primary_hue="blue",
-        secondary_hue="slate",
-    )
+    blocks_kwargs: dict[str, Any] = {"title": "SatQuery AI — Remote Sensing Assistant"}
+    if not _theme_in_launch(gr):
+        blocks_kwargs["theme"] = get_theme()
 
-    with gr.Blocks(theme=custom_theme, title="SatQuery AI — Remote Sensing Assistant") as demo:
+    with gr.Blocks(**blocks_kwargs) as demo:
         gr.Markdown(
             """
             # 🛰️ SatQuery AI — Agentic Remote Sensing Assistant
@@ -443,13 +505,18 @@ def main() -> None:
     print(f"  Host: {args.server_name}:{args.port}")
     print("=" * 60)
 
+    import gradio as gr
+
     demo = build_app()
-    demo.launch(
-        server_name=args.server_name,
-        server_port=args.port,
-        share=share_url,
-        allowed_paths=[tempfile.gettempdir()],
-    )
+    launch_kwargs: dict[str, Any] = {
+        "server_name": args.server_name,
+        "server_port": args.port,
+        "share": share_url,
+        "allowed_paths": [tempfile.gettempdir()],
+    }
+    if _theme_in_launch(gr):
+        launch_kwargs["theme"] = get_theme()
+    demo.launch(**launch_kwargs)
 
 
 if __name__ == "__main__":

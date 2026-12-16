@@ -77,7 +77,11 @@ def _image_to_base64_uri(image_path: str | Path | None) -> str | None:
         return None
 
 
-def generate_html_report(trace: dict[str, Any], output_path: str | Path | None = None) -> str:
+def generate_html_report(
+    trace: dict[str, Any],
+    output_path: str | Path | None = None,
+    preview_image_path: str | Path | None = None,
+) -> str:
     """Generate a self-contained, high-polish HTML report from an execution trace.
 
     Parameters
@@ -86,6 +90,8 @@ def generate_html_report(trace: dict[str, Any], output_path: str | Path | None =
         Execution trace adhering to Spec §6.3.
     output_path : str | Path | None
         Optional file path to write the HTML report to.
+    preview_image_path : str | Path | None
+        Optional fallback image path embedded for single-image tasks when no overlay exists.
 
     Returns
     -------
@@ -98,10 +104,14 @@ def generate_html_report(trace: dict[str, Any], output_path: str | Path | None =
     outputs = trace.get("outputs", {})
     text = _render_markdown_safe(str(outputs.get("text", "")))
     confidence = float(outputs.get("confidence", 0.0))
-    conf_pct = round(confidence * 100.0, 1)
+    conf_pct = max(0.0, min(100.0, round(confidence * 100.0, 1)))
 
     overlay_path = outputs.get("overlay")
     overlay_uri = _image_to_base64_uri(overlay_path)
+    preview_title = "Visual Evidence Overlay"
+    if not overlay_uri and preview_image_path:
+        overlay_uri = _image_to_base64_uri(preview_image_path)
+        preview_title = "Analyzed Imagery Preview"
 
     stats = trace.get("stats", {})
     inputs = trace.get("inputs", [])
@@ -122,7 +132,7 @@ def generate_html_report(trace: dict[str, Any], output_path: str | Path | None =
     for inp in inputs:
         name = html.escape(str(inp.get("name", "Unknown")))
         mod = html.escape(str(inp.get("modality", "unknown")))
-        size = inp.get("size", "N/A")
+        size = html.escape(str(inp.get("size", "N/A")))
         date_str = inp.get("date")
         date_part = f" | Date: <code>{html.escape(str(date_str))}</code>" if date_str else ""
         inputs_html += f"<li><strong>{name}</strong> — Modality: <code>{mod}</code> | Size: <code>{size}</code>{date_part}</li>"
@@ -143,14 +153,14 @@ def generate_html_report(trace: dict[str, Any], output_path: str | Path | None =
     val_badge = '<span class="badge badge-success">Passed</span>' if val_passed else '<span class="badge badge-danger">Failed</span>'
     val_msgs_html = "".join(f"<li>{html.escape(str(m))}</li>" for m in val_msgs) or "<li>None</li>"
 
-    # Format overlay preview
+    # Format overlay / single-image preview
     overlay_html = ""
     if overlay_uri:
         overlay_html = f"""
         <div class="card">
-            <h3>Visual Evidence Overlay</h3>
+            <h3>{preview_title}</h3>
             <div class="img-container">
-                <img src="{overlay_uri}" alt="Visual Evidence Overlay" />
+                <img src="{overlay_uri}" alt="{preview_title}" />
             </div>
         </div>
         """

@@ -7,6 +7,7 @@ rendering for Vision-Language Models (VLM), and evidence overlay rendering.
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any
 import numpy as np
 from PIL import Image, ImageColor
@@ -17,13 +18,19 @@ except (ImportError, Exception):
     rasterio = None
 
 
-def detect_modality(array: np.ndarray, user_tag: str | None = None) -> str:
-    """Detect image modality based on user tag or array heuristics.
+def detect_modality(
+    array: np.ndarray,
+    user_tag: str | None = None,
+    file_path: str | Path | None = None,
+) -> str:
+    """Detect image modality based on user tag, array heuristics, or filename hint.
 
     Heuristics:
     - If user_tag provided: normalize and return user tag.
     - 1-2 bands with values suggesting dB (negative values, typical SAR range) -> 'sar'
-    - 1-2 bands with non-negative values -> 'optical'
+    - 1-2 bands with non-negative values and an explicit SAR filename token (e.g. ``*_sar.png``,
+      ``sentinel1_*.png``, ``s1_*.tif``) -> 'sar'
+    - 1-2 bands with non-negative values otherwise -> 'optical'
     - 3 bands -> 'optical'
     - >3 bands -> 'multispectral'
     - Otherwise -> 'unknown'
@@ -41,6 +48,12 @@ def detect_modality(array: np.ndarray, user_tag: str | None = None) -> str:
     if bands in (1, 2):
         if len(finite_vals) > 0 and np.min(finite_vals) < 0:
             return "sar"
+        if file_path is not None:
+            stem = Path(file_path).stem.lower()
+            tokens = {tok for tok in re.split(r"[^a-z0-9]+", stem) if tok}
+            sar_tokens = {"sar", "radar", "s1", "sentinel1", "vv", "vh"}
+            if (tokens & sar_tokens or "sentinel_1" in stem or "sentinel-1" in stem) and "optical" not in tokens:
+                return "sar"
         return "optical"
     elif bands == 3:
         return "optical"
@@ -151,7 +164,7 @@ def load_image(path: str | Path, modality: str | None = None) -> dict[str, Any]:
                     "format": pil_img.format or "Image",
                 }
 
-    detected_modality = detect_modality(array, user_tag=modality)
+    detected_modality = detect_modality(array, user_tag=modality, file_path=file_path)
 
     return {
         "array": array,
