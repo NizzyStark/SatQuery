@@ -179,6 +179,7 @@ def percentile_stretch(
         p_max = np.max(valid_vals)
         if p_max > p_min:
             scaled = np.clip((band - p_min) / (p_max - p_min), 0.0, 1.0)
+            scaled = np.nan_to_num(scaled, nan=0.0)
             return (scaled * 255.0).astype(np.uint8)
         return np.zeros(band.shape, dtype=np.uint8)
 
@@ -321,11 +322,20 @@ def render_overlay(
             gray = percentile_stretch(base_image)
             base_pil = Image.fromarray(np.stack([gray, gray, gray], axis=-1), mode="RGB")
         elif base_image.ndim == 3:
-            if base_image.shape[0] in (1, 3, 4):
+            # Distinguish HWC (H, W, 3|4) from CHW (bands, H, W) including 12-band optical & 2-band SAR
+            is_hwc = (
+                base_image.shape[2] in (3, 4)
+                and base_image.shape[0] > 4
+                and base_image.shape[1] > 4
+            )
+            if is_hwc:
+                rgb = base_image[..., :3]
+                if rgb.dtype != np.uint8:
+                    rgb = np.stack([percentile_stretch(rgb[..., c]) for c in range(3)], axis=-1)
+                base_pil = Image.fromarray(rgb.astype(np.uint8), mode="RGB")
+            else:
                 base_dict = {"array": base_image, "modality": "optical"}
                 base_pil = render_for_vlm(base_dict)
-            else:
-                base_pil = Image.fromarray(base_image.astype(np.uint8), mode="RGB")
         else:
             raise ValueError(f"Unsupported array shape for base_image: {base_image.shape}")
     else:

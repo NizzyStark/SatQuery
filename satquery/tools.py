@@ -416,8 +416,14 @@ def _compute_change_mask(
     a1_norm = np.empty_like(a1)
     a2_norm = np.empty_like(a2)
     for b in range(a1.shape[0]):
-        lo = min(float(np.nanmin(a1[b])), float(np.nanmin(a2[b])))
-        hi = max(float(np.nanmax(a1[b])), float(np.nanmax(a2[b])))
+        finite1 = a1[b][np.isfinite(a1[b])]
+        finite2 = a2[b][np.isfinite(a2[b])]
+        if finite1.size == 0 or finite2.size == 0:
+            a1_norm[b] = np.zeros_like(a1[b])
+            a2_norm[b] = np.zeros_like(a2[b])
+            continue
+        lo = min(float(np.min(finite1)), float(np.min(finite2)))
+        hi = max(float(np.max(finite1)), float(np.max(finite2)))
         if hi - lo > 1e-8:
             a1_norm[b] = (a1[b] - lo) / (hi - lo)
             a2_norm[b] = (a2[b] - lo) / (hi - lo)
@@ -425,30 +431,32 @@ def _compute_change_mask(
             a1_norm[b] = np.zeros_like(a1[b])
             a2_norm[b] = np.zeros_like(a2[b])
 
-    # Absolute difference, then mean across bands → single channel
+    # Absolute difference, then mean across bands → single channel (NaN-safe)
     abs_diff = np.abs(a2_norm - a1_norm)
-    diff_map = np.mean(abs_diff, axis=0)  # (H, W) in [0, 1]
+    valid_mask = np.all(np.isfinite(abs_diff), axis=0)
+    diff_map = np.where(valid_mask, np.mean(np.nan_to_num(abs_diff, nan=0.0), axis=0), 0.0)  # (H, W) in [0, 1]
 
-    # Gaussian blur to suppress noise
+    # Gaussian blur to suppress noise (NaNs already masked to 0.0)
     diff_smooth = gaussian_filter(diff_map, sigma=sigma)
 
-    # Threshold
+    # Threshold (run Otsu strictly on finite/valid pixels)
     if diff_threshold is not None:
         thr = float(np.clip(diff_threshold, 0.1, 0.5))
+    elif not np.any(valid_mask):
+        thr = 1.0
     else:
-        # Otsu on the smoothed difference
-        # Guard against constant images (no variance → Otsu fails or returns 0)
-        diff_range = float(np.max(diff_smooth) - np.min(diff_smooth))
+        valid_smooth = diff_smooth[valid_mask]
+        diff_range = float(np.max(valid_smooth) - np.min(valid_smooth))
         if diff_range < 1e-8:
             # Constant diff → no change at all
             thr = 1.0  # nothing exceeds this → empty mask
         else:
             try:
-                thr = float(threshold_otsu(diff_smooth))
+                thr = float(threshold_otsu(valid_smooth))
             except ValueError:
                 thr = 0.2  # fallback
 
-    mask = diff_smooth >= thr
+    mask = valid_mask & (diff_smooth >= thr)
 
     # Morphological open then close to clean up
     selem = disk(2)
@@ -535,8 +543,26 @@ def change_analyze(
     changed_pixels = int(np.sum(change_mask))
     change_pct = round(100.0 * changed_pixels / total_pixels, 2) if total_pixels > 0 else 0.0
 
-    # ── 4. Overlay change mask on the later image ────────────────────────
-    overlay_img = render_overlay(image_dict_after, change_mask, color=(255, 0, 0), alpha=0.45)
+    # ── 4. Overlay change mask on the aligned/reprojected later image ────
+    aligned_before_dict = {
+        **image_dict_before,
+        "array": arr_before,
+        "meta": {
+            **image_dict_before.get("meta", {}),
+            "size": (int(arr_before.shape[2]), int(arr_before.shape[1])),
+            "bands": int(arr_before.shape[0]),
+        },
+    }
+    aligned_after_dict = {
+        **image_dict_after,
+        "array": arr_after,
+        "meta": {
+            **image_dict_after.get("meta", {}),
+            "size": (int(arr_after.shape[2]), int(arr_after.shape[1])),
+            "bands": int(arr_after.shape[0]),
+        },
+    }
+    overlay_img = render_overlay(aligned_after_dict, change_mask, color=(255, 0, 0), alpha=0.45)
 
     # Save overlay
     if output_dir is None:
@@ -549,8 +575,8 @@ def change_analyze(
     # ── 5. VLM narration ─────────────────────────────────────────────────
     vlm_client = vlm or get_vlm()
 
-    pil_before = render_for_vlm(image_dict_before)
-    pil_after = render_for_vlm(image_dict_after)
+    pil_before = render_for_vlm(aligned_before_dict)
+    pil_after = render_for_vlm(aligned_after_dict)
 
     # Compute grounded spatial & brightness summary from the computed change mask
     h_m, w_m = change_mask.shape
@@ -579,22 +605,27 @@ def change_analyze(
 
     brightness_hint = ""
     if changed_pixels > 0:
-        # Per-pixel brightness delta across channels so opposing changes
+        # Per-pixel brightness delta across channels (NaN-safe) so opposing changes
         # (e.g. river ice melting dark + clouds/snow brightening land) don't cancel out
-        pix_before = np.mean(arr_before[:, change_mask], axis=0)
-        pix_after = np.mean(arr_after[:, change_mask], axis=0)
-        pix_delta = pix_after - pix_before
-        scale = max(1.0, float(np.max(arr_before) - np.min(arr_before)))
-        thr = 0.05 * scale
-        darker_pct = round(100.0 * float(np.sum(pix_delta < -thr)) / float(changed_pixels), 1)
-        brighter_pct = round(100.0 * float(np.sum(pix_delta > thr)) / float(changed_pixels), 1)
-        parts: list[str] = []
-        if darker_pct >= 15.0:
-            parts.append(f"{darker_pct}% of changed pixels became darker in Image 2 (bright in Image 1 → dark in Image 2)")
-        if brighter_pct >= 15.0:
-            parts.append(f"{brighter_pct}% of changed pixels became brighter in Image 2 (dark in Image 1 → bright in Image 2)")
-        if parts:
-            brightness_hint = "Brightness direction: " + "; ".join(parts) + ". "
+        pix_before = np.nanmean(arr_before[:, change_mask], axis=0)
+        pix_after = np.nanmean(arr_after[:, change_mask], axis=0)
+        finite_delta_mask = np.isfinite(pix_before) & np.isfinite(pix_after)
+        if np.any(finite_delta_mask):
+            pix_delta = pix_after[finite_delta_mask] - pix_before[finite_delta_mask]
+            finite_before = arr_before[np.isfinite(arr_before)]
+            raw_range = float(np.max(finite_before) - np.min(finite_before)) if finite_before.size > 0 else 1.0
+            scale = max(1.0, raw_range)
+            thr = 0.05 * scale
+            denom = float(pix_delta.size)
+            darker_pct = round(100.0 * float(np.sum(pix_delta < -thr)) / denom, 1)
+            brighter_pct = round(100.0 * float(np.sum(pix_delta > thr)) / denom, 1)
+            parts: list[str] = []
+            if darker_pct >= 15.0:
+                parts.append(f"{darker_pct}% of changed pixels became darker in Image 2 (bright in Image 1 → dark in Image 2)")
+            if brighter_pct >= 15.0:
+                parts.append(f"{brighter_pct}% of changed pixels became brighter in Image 2 (dark in Image 1 → bright in Image 2)")
+            if parts:
+                brightness_hint = "Brightness direction: " + "; ".join(parts) + ". "
 
     d1 = dates[0].strip() if dates and len(dates) >= 1 and dates[0] else ""
     d2 = dates[1].strip() if dates and len(dates) >= 2 and dates[1] else ""
@@ -763,32 +794,40 @@ def _extract_sar_features(
     buildup_mask : np.ndarray (H, W) bool
     """
     vv = arr_sar[0].astype(np.float64)
+    valid = np.isfinite(vv)
+    if not np.any(valid):
+        empty = np.zeros_like(vv, dtype=bool)
+        return empty, empty
 
-    # Water has specular reflection → very low backscatter
-    vv_range = float(np.nanmax(vv) - np.nanmin(vv))
+    vv_valid = vv[valid]
+
+    # Water has specular reflection → very low backscatter (NaN-safe)
+    vv_range = float(np.max(vv_valid) - np.min(vv_valid))
+    med = float(np.median(vv_valid))
     if vv_range > 1e-5:
         try:
             # Otsu on the lower mode of backscatter separates specular water from terrain/urban
-            med = float(np.median(vv))
-            lower_mode = vv[vv < med]
-            if len(lower_mode) > 10 and float(np.nanmax(lower_mode) - np.nanmin(lower_mode)) > 1e-5:
+            lower_mode = vv_valid[vv_valid < med]
+            if len(lower_mode) > 10 and float(np.max(lower_mode) - np.min(lower_mode)) > 1e-5:
                 thr_otsu = float(threshold_otsu(lower_mode))
             else:
-                thr_otsu = float(threshold_otsu(vv))
-            water_mask = vv < thr_otsu
+                thr_otsu = float(threshold_otsu(vv_valid))
+            water_mask = valid & (vv < thr_otsu)
         except ValueError:
-            water_mask = vv < float(np.percentile(vv, 20))
+            water_mask = valid & (vv < float(np.percentile(vv_valid, 20)))
     else:
         water_mask = np.zeros_like(vv, dtype=bool)
 
     # Built-up has double-bounce corner reflection → high backscatter + high local texture
-    mean_vv = uniform_filter(vv, size=5)
-    sqr_mean = uniform_filter(vv**2, size=5)
+    # Fill NaN swath borders with finite median before spatial filtering
+    vv_filled = np.where(valid, vv, med)
+    mean_vv = uniform_filter(vv_filled, size=5)
+    sqr_mean = uniform_filter(vv_filled**2, size=5)
     var_vv = np.maximum(0.0, sqr_mean - mean_vv**2)
     std_vv = np.sqrt(var_vv)
 
-    hi_backscatter = vv > float(np.percentile(vv, 75))
-    hi_texture = std_vv > float(np.percentile(std_vv, 70))
+    hi_backscatter = valid & (vv > float(np.percentile(vv_valid, 75)))
+    hi_texture = valid & (std_vv > float(np.percentile(std_vv[valid], 70)))
     buildup_mask = hi_backscatter & hi_texture & (~water_mask)
 
     # Morphological cleanup

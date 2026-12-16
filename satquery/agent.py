@@ -54,17 +54,29 @@ CHANGE_KEYWORDS = [
     r"\bdifference\b",
     r"\bdifferences\b",
     r"\bdeforestation\b",
-    r"\bflood\b",
 ]
 
-OPTSAR_KEYWORDS = [
-    r"\bsar\b",
-    r"\bradar\b",
+# Phrases that explicitly require 2-sensor Optical + SAR fusion
+OPTSAR_FUSION_KEYWORDS = [
     r"\boptical together\b",
     r"\bboth sensors\b",
     r"\boptical and sar\b",
     r"\bsar and optical\b",
+    r"\boptical and radar\b",
+    r"\bradar and optical\b",
     r"\bcomplementary\b",
+    r"\bcombine optical\b",
+    r"\bsar\b.*\boptical\b",
+    r"\boptical\b.*\bsar\b",
+    r"\bradar\b.*\boptical\b",
+    r"\boptical\b.*\bradar\b",
+]
+
+# Single-sensor SAR/fusion terms (valid in single-image VQA when num_images == 1,
+# or routed to optsar_analyze when num_images == 2)
+OPTSAR_KEYWORDS = OPTSAR_FUSION_KEYWORDS + [
+    r"\bsar\b",
+    r"\bradar\b",
     r"\bbackscatter\b",
     r"\bbuilt-up and water\b",
     r"\bwater and built-up\b",
@@ -129,42 +141,67 @@ class SatQueryAgent:
         """
         q_lower = query.strip().lower()
         mode_lower = mode.strip().lower()
-        mods = [m.lower() for m in (modalities or [])]
+        mods = [str(m).strip().lower() for m in (modalities or [])]
 
         has_change_kw = any(re.search(pat, q_lower) for pat in CHANGE_KEYWORDS)
-        has_optsar_kw = any(re.search(pat, q_lower) for pat in OPTSAR_KEYWORDS)
+        has_optsar_fusion_kw = any(re.search(pat, q_lower) for pat in OPTSAR_FUSION_KEYWORDS)
+        has_optsar_kw = has_optsar_fusion_kw or any(re.search(pat, q_lower) for pat in OPTSAR_KEYWORDS)
         has_caption_kw = any(re.search(pat, q_lower) for pat in CAPTION_KEYWORDS)
 
-        # Rule 1: Change Analysis
-        if mode_lower == "bitemporal" or has_change_kw:
+        # Explicit mode='single': enforce single-image caption/vqa only
+        if mode_lower == "single":
+            return ("caption" if has_caption_kw else "vqa"), None
+
+        # Explicit mode='bitemporal': check image count and optical-SAR conflict
+        if mode_lower == "bitemporal":
             if num_images == 1:
                 return (
                     None,
                     "Conflict: Query requires bi-temporal change analysis, but only 1 image "
                     "was provided. Change analysis requires two images of the same area from different dates.",
                 )
-            if mode_lower == "optical_sar":
-                # User forced optical_sar mode but query asks about temporal change
+            if has_optsar_fusion_kw and not has_change_kw:
                 return (
                     None,
-                    "Conflict: Bi-temporal change queries require two images of the same modality "
-                    "at different dates, but operational mode was set to 'optical_sar'.",
+                    "Conflict: Optical-SAR queries require one optical and one SAR image, "
+                    "but operational mode was set to 'bitemporal'.",
                 )
             return "change_analyze", None
 
-        # Rule 2: Optical-SAR Analysis
-        if mode_lower == "optical_sar" or has_optsar_kw:
+        # Explicit mode='optical_sar': check image count and temporal change conflict
+        if mode_lower == "optical_sar":
             if num_images == 1:
                 return (
                     None,
                     "Conflict: Query requires multi-sensor optical and SAR analysis, but only 1 image "
                     "was provided. Optical-SAR analysis requires one optical and one SAR image.",
                 )
-            if mode_lower == "bitemporal":
+            if has_change_kw and not has_optsar_fusion_kw:
                 return (
                     None,
-                    "Conflict: Optical-SAR queries require one optical and one SAR image, "
-                    "but operational mode was set to 'bitemporal'.",
+                    "Conflict: Bi-temporal change queries require two images of the same modality "
+                    "at different dates, but operational mode was set to 'optical_sar'.",
+                )
+            return "optsar_analyze", None
+
+        # Auto mode:
+        # Rule 1: Change Analysis
+        if has_change_kw:
+            if num_images == 1:
+                return (
+                    None,
+                    "Conflict: Query requires bi-temporal change analysis, but only 1 image "
+                    "was provided. Change analysis requires two images of the same area from different dates.",
+                )
+            return "change_analyze", None
+
+        # Rule 2: Optical-SAR Analysis
+        if has_optsar_fusion_kw or (has_optsar_kw and num_images == 2):
+            if num_images == 1:
+                return (
+                    None,
+                    "Conflict: Query requires multi-sensor optical and SAR analysis, but only 1 image "
+                    "was provided. Optical-SAR analysis requires one optical and one SAR image.",
                 )
             return "optsar_analyze", None
 
@@ -342,7 +379,11 @@ class SatQueryAgent:
                     q_low = query.strip().lower()
                     is_specific_q = q_low.startswith(("has ", "is ", "are ", "did ", "does ", "how ", "where "))
                     c_mode = "vqa" if is_specific_q else "describe"
-                diff_thr = validated_params.get("diff_threshold")
+                diff_thr = (
+                    validated_params.get("diff_threshold")
+                    if ("diff_threshold" in params and params["diff_threshold"] is not None)
+                    else None
+                )
                 tool_result = change_analyze(
                     image_dict_before=image_dicts[0],
                     image_dict_after=image_dicts[1],
@@ -366,9 +407,10 @@ class SatQueryAgent:
                         targets = "built_up"
                     else:
                         targets = "both"
-                # Identify optical vs SAR dicts
+                # Identify optical vs SAR dicts (case-insensitive)
                 opt_set = {"optical", "multispectral"}
-                if image_dicts[0].get("modality") in opt_set:
+                first_mod = str(image_dicts[0].get("modality", "")).strip().lower()
+                if first_mod in opt_set:
                     opt_dict, sar_dict = image_dicts[0], image_dicts[1]
                 else:
                     opt_dict, sar_dict = image_dicts[1], image_dicts[0]
