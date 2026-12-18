@@ -15,7 +15,15 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from app import _extract_file_path, analyze_query, build_app, check_compatibility, reset_agent
+from app import (
+    _extract_file_path,
+    _format_structured_output,
+    _load_demo_preset,
+    analyze_query,
+    build_app,
+    check_compatibility,
+    reset_agent,
+)
 
 
 def _create_sample_png(path: Path, color=(100, 150, 200)) -> str:
@@ -120,3 +128,46 @@ def test_build_app_no_gradio_theme_warning():
     assert demo is not None
     theme_warnings = [w for w in caught if "theme" in str(w.message).lower()]
     assert not theme_warnings, f"Unexpected Gradio theme warning: {theme_warnings}"
+
+
+def test_format_structured_output_converts_paragraph_to_bullets_and_table():
+    """Plain prose paragraphs are formatted into structured Key Finding, bullets, and metrics table."""
+    raw = (
+        "Vegetation covers the northwest quadrant. "
+        "A water reservoir appears in the southwest. "
+        "Built-up structures span the east."
+    )
+    formatted = _format_structured_output(
+        raw_text=raw,
+        task="optsar_analyze",
+        confidence=0.92,
+        latency_s=1.25,
+        vlm_backend="transformers",
+        is_mock=False,
+        stats={
+            "water_pct": 18.5,
+            "water_both_pct": 12.0,
+            "water_agreement_ratio": 0.65,
+            "built_up_pct": 24.2,
+            "built_up_both_pct": 16.0,
+            "built_up_agreement_ratio": 0.66,
+        },
+    )
+    assert "### Optical–SAR Multi-Sensor Fusion" in formatted
+    assert "#### Key Finding" in formatted
+    assert "> Vegetation covers the northwest quadrant." in formatted
+    assert "#### Detailed Observations" in formatted
+    assert "- A water reservoir appears in the southwest." in formatted
+    assert "| Water Coverage (Fused) | `18.5%` |" in formatted
+    assert "| Built-Up Coverage (Fused) | `24.2%` |" in formatted
+
+
+def test_load_demo_preset_values():
+    """Demo preset loader returns valid demo paths, modes, and queries."""
+    f1, f2, mode, mod1, mod2, q = _load_demo_preset("optsar")
+    assert f1 is not None and f1.endswith("optsar_optical.png")
+    assert f2 is not None and f2.endswith("optsar_sar.png")
+    assert mode == "optical_sar"
+    assert mod1 == "optical"
+    assert mod2 == "sar"
+    assert len(q) > 10

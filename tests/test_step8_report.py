@@ -90,3 +90,23 @@ def test_export_json_trace(tmp_path: Path):
     loaded = json.loads(Path(saved_path).read_text(encoding="utf-8"))
     assert loaded["task"] == "caption"
     assert loaded["outputs"]["confidence"] == 0.92
+
+
+def test_render_markdown_safe_tables_lists_and_quotes(tmp_path: Path):
+    """Verify _render_markdown_safe renders tables, ordered lists, and blockquotes safely."""
+    from satquery.report import _render_markdown_safe
+
+    md = (
+        "### Remote-Sensing Scene Caption\n\n"
+        "> Dense forest canopy covers the northern sector.\n\n"
+        "1. First observation\n"
+        "2. Second observation\n\n"
+        "| Metric | Value |\n"
+        "| :--- | :--- |\n"
+        "| Changed Area | `14.5%` |\n"
+    )
+    rendered = _render_markdown_safe(md)
+    assert "<h4" in rendered
+    assert "<blockquote" in rendered
+    assert "<ol" in rendered and "<li>" not in rendered.replace("<li ", "")
+    assert "<table" in rendered and "<th>Metric</th>" in rendered and "<td><code>14.5%</code></td>" in rendered

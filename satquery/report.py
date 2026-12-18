@@ -20,43 +20,88 @@ from typing import Any
 
 
 def _render_markdown_safe(raw_text: str) -> str:
-    """Safely escape text and convert simple Markdown (headings, bold, bullets) to HTML."""
+    """Safely escape text and convert Markdown (headings, blockquotes, lists, tables, bold, code) to HTML."""
     escaped = html.escape(raw_text or "")
     lines = escaped.splitlines()
     out: list[str] = []
-    in_list = False
+    list_tag: str | None = None
+    in_table = False
 
     def _inline(s: str) -> str:
         s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
         s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
         return s
 
+    def _close_blocks() -> None:
+        nonlocal list_tag, in_table
+        if list_tag:
+            out.append(f"</{list_tag}>")
+            list_tag = None
+        if in_table:
+            out.append("</tbody></table>")
+            in_table = False
+
     for line in lines:
         stripped = line.strip()
         if not stripped:
-            if in_list:
-                out.append("</ul>")
-                in_list = False
+            _close_blocks()
             continue
-        heading_match = re.match(r"^#{1,4}\s+(.+)$", stripped)
-        if heading_match:
-            if in_list:
-                out.append("</ul>")
-                in_list = False
-            out.append(f"<h4 style='margin:0.75rem 0 0.25rem 0;'>{_inline(heading_match.group(1))}</h4>")
-        elif stripped.startswith(("- ", "* ")):
-            if not in_list:
-                out.append("<ul style='margin:0.25rem 0 0.5rem 1.25rem;'>")
-                in_list = True
-            out.append(f"<li>{_inline(stripped[2:])}</li>")
-        else:
-            if in_list:
-                out.append("</ul>")
-                in_list = False
-            out.append(f"<p style='margin:0.4rem 0;'>{_inline(stripped)}</p>")
 
-    if in_list:
-        out.append("</ul>")
+        # Markdown table row: | col1 | col2 |
+        if stripped.startswith("|") and stripped.endswith("|") and len(stripped) >= 3:
+            cells = [c.strip() for c in stripped[1:-1].split("|")]
+            # Skip separator row like | --- | --- |
+            if all(re.match(r"^:?-{2,}:?$", c) for c in cells):
+                continue
+            if list_tag:
+                out.append(f"</{list_tag}>")
+                list_tag = None
+            if not in_table:
+                out.append("<table style='margin:0.65rem 0;'><thead><tr>")
+                for c in cells:
+                    out.append(f"<th>{_inline(c)}</th>")
+                out.append("</tr></thead><tbody>")
+                in_table = True
+            else:
+                out.append("<tr>")
+                for c in cells:
+                    out.append(f"<td>{_inline(c)}</td>")
+                out.append("</tr>")
+            continue
+
+        if in_table:
+            out.append("</tbody></table>")
+            in_table = False
+
+        heading_match = re.match(r"^#{1,4}\s+(.+)$", stripped)
+        ol_match = re.match(r"^\d+\.\s+(.+)$", stripped)
+        if heading_match:
+            _close_blocks()
+            out.append(f"<h4 style='margin:0.85rem 0 0.35rem 0;color:#0f172a;'>{_inline(heading_match.group(1))}</h4>")
+        elif stripped.startswith("&gt; "):
+            _close_blocks()
+            out.append(
+                "<blockquote style='margin:0.5rem 0;padding:0.5rem 0.85rem;border-left:3px solid #2563eb;"
+                "background:#eff6ff;border-radius:0 6px 6px 0;'>"
+                f"{_inline(stripped[5:])}</blockquote>"
+            )
+        elif stripped.startswith(("- ", "* ")):
+            if list_tag != "ul":
+                _close_blocks()
+                out.append("<ul style='margin:0.35rem 0 0.65rem 1.25rem;'>")
+                list_tag = "ul"
+            out.append(f"<li style='margin:0.25rem 0;'>{_inline(stripped[2:])}</li>")
+        elif ol_match:
+            if list_tag != "ol":
+                _close_blocks()
+                out.append("<ol style='margin:0.35rem 0 0.65rem 1.25rem;'>")
+                list_tag = "ol"
+            out.append(f"<li style='margin:0.25rem 0;'>{_inline(ol_match.group(1))}</li>")
+        else:
+            _close_blocks()
+            out.append(f"<p style='margin:0.45rem 0;'>{_inline(stripped)}</p>")
+
+    _close_blocks()
     return "\n".join(out) if out else ""
 
 
