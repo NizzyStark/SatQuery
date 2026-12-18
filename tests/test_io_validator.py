@@ -353,14 +353,14 @@ def test_validate_inputs_auto_mode() -> None:
 
 def test_param_validation() -> None:
     """Test parameter validation against registry constraints (in-range & clipping)."""
-    # Test vqa max_new_tokens clipping: range [16, 128]
+    # Test vqa max_new_tokens clipping: range [16, 256]
     val_normal, msgs_normal = validate_params("vqa", {"max_new_tokens": 64})
     assert val_normal["max_new_tokens"] == 64
     assert len(msgs_normal) == 0
 
-    val_high, msgs_high = validate_params("vqa", {"max_new_tokens": 256})
-    assert val_high["max_new_tokens"] == 128
-    assert any("clipped to maximum 128" in m for m in msgs_high)
+    val_high, msgs_high = validate_params("vqa", {"max_new_tokens": 512})
+    assert val_high["max_new_tokens"] == 256
+    assert any("clipped to maximum 256" in m for m in msgs_high)
 
     val_low, msgs_low = validate_params("vqa", {"max_new_tokens": 5})
     assert val_low["max_new_tokens"] == 16

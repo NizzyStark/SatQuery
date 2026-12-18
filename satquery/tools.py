@@ -118,7 +118,7 @@ def reset_vlm() -> None:
 def vqa(
     image_dict: dict[str, Any],
     question: str,
-    max_new_tokens: int = 128,
+    max_new_tokens: int = 256,
     vlm: VLMClient | None = None,
 ) -> ToolResult:
     """Visual Question Answering on a single remote-sensing image.
@@ -130,7 +130,7 @@ def vqa(
     question : str
         Natural-language question about the image.
     max_new_tokens : int
-        Maximum tokens for the answer (clamped to 16-128).
+        Maximum tokens for the answer (clamped to 16-256).
     vlm : VLMClient | None
         Optional pre-initialised VLM. Uses shared singleton if *None*.
 
@@ -140,7 +140,7 @@ def vqa(
     """
     t0 = time.perf_counter()
 
-    max_new_tokens = max(16, min(128, int(max_new_tokens)))
+    max_new_tokens = max(16, min(256, int(max_new_tokens)))
     vlm_client = vlm or get_vlm()
 
     # Render image for the VLM
@@ -232,8 +232,8 @@ def caption(
     pil_image = render_for_vlm(image_dict)
     prompt = _CAPTION_PROMPTS[detail]
 
-    # Use more tokens for detailed captions
-    max_tokens = 64 if detail == "brief" else 128
+    # Use more tokens for detailed captions so multi-sentence descriptions finish cleanly
+    max_tokens = 64 if detail == "brief" else 320
 
     result = vlm_client.generate(
         images=[pil_image],

@@ -232,6 +232,8 @@ def analyze_query(
         result = agent.run(**run_kwargs)
 
         answer_text = result.get("text", "")
+        # Escape tildes so Gradio's GFM Markdown parser doesn't turn '~144,088 ... ~112,800' into strikethrough
+        answer_text = answer_text.replace("~", r"\~")
         confidence = float(result.get("confidence", 0.0))
         overlay_path = result.get("overlay")
 

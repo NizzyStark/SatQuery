@@ -1,7 +1,7 @@
 tools:
   vqa:
     inputs: single_image
-    params: {max_new_tokens: [16, 128]}
+    params: {max_new_tokens: [16, 256]}
   caption:
     inputs: single_image
     params: {detail: [brief, detailed]}
