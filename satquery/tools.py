@@ -146,14 +146,15 @@ def vqa(
     # Render image for the VLM
     pil_image = render_for_vlm(image_dict)
 
-    # Build prompt — frame it for remote-sensing context with structured output
+    # Build prompt — frame it for remote-sensing context (plain text + simple bullets; UI handles HUD formatting)
     prompt = (
         "You are an expert remote-sensing analyst. "
         "Carefully examine surface features including water bodies (rivers, lakes, reservoirs, ponds, or standing water), "
         "vegetation canopy, agricultural land, and built-up infrastructure. "
-        "Answer the following question about the satellite/aerial image using clean Markdown:\n"
+        "Answer the following question in plain text (do not use code blocks or Markdown tables):\n"
         "- Start with a clear one-sentence direct answer.\n"
-        "- Follow with 2-4 concise bullet points detailing key visual evidence and spatial locations (e.g. upper-left, center, lower-right).\n\n"
+        "- Follow with 2-4 concise bullet points using '- ' detailing key visual evidence and spatial locations (e.g. upper-left, center, lower-right).\n"
+        "Report only visually observable surface features — do not guess country names, seasons, or climate zones.\n\n"
         f"Question: {question}\n"
         "Answer:"
     )
@@ -190,13 +191,16 @@ _CAPTION_PROMPTS = {
     "brief": (
         "You are an expert remote-sensing analyst. "
         "Provide a brief one-sentence caption describing the main land-cover "
-        "types and notable features visible in this satellite/aerial image."
+        "types and notable features visible in this satellite/aerial image. "
+        "Describe only visually observable features without guessing country names, seasons, or climate zones."
     ),
     "detailed": (
         "You are an expert remote-sensing analyst. "
-        "Provide a detailed, structured Markdown description of this satellite/aerial image:\n"
-        "1. **Overview:** One concise summary sentence of the overall scene.\n"
-        "2. **Land Cover & Features:** 3-5 bullet points covering vegetation, water bodies, built-up infrastructure, roads, and agriculture with spatial locations (e.g. upper-left, center, bottom edge)."
+        "Describe this satellite/aerial image clearly in plain text (do not use code blocks or tables). "
+        "Start with one concise overview sentence, then provide 3-4 short bullet points using '- ' "
+        "covering visually observable land-cover types (vegetation, water bodies, built-up areas, roads, agriculture) "
+        "and their spatial locations (e.g. upper-left, center, bottom edge). "
+        "Report only what is directly visible — do not guess or invent country names, seasons, or climate zones."
     ),
 }
 
@@ -660,10 +664,10 @@ def change_analyze(
             "Carefully pay attention to the direction of change from Image 1 (BEFORE) to Image 2 (AFTER): "
             "explicitly distinguish features that disappeared or turned darker (e.g. bright ice/snow melting into dark open water) "
             "from features that appeared or turned brighter (e.g. new clouds, snow cover on land, clearing, or construction). "
-            "Report ONLY changes clearly visible between the two images without repeating points.\n"
-            "Format your response cleanly in Markdown:\n"
-            "- **Summary:** One clear sentence stating the main temporal change.\n"
-            "- **Key Changes:** 2-4 concise bullet points specifying what changed, direction (appeared/disappeared/increased/decreased), and spatial location."
+            "Report ONLY changes clearly visible between the two images without repeating points, and do not guess country names or climate zones.\n"
+            "Respond in plain text (no code blocks or tables):\n"
+            "- Summary: One clear sentence stating the main temporal change.\n"
+            "- Key Changes: 2-4 concise bullet points using '- ' specifying what changed, direction (appeared/disappeared/increased/decreased), and spatial location."
         )
     else:  # vqa mode
         vlm_prompt = (
@@ -672,7 +676,7 @@ def change_analyze(
             f"Pixel-difference analysis detected change across approximately {change_pct}% of the scene. "
             f"{region_hint}{brightness_hint}"
             "Pay careful attention to the direction from Image 1 (BEFORE) to Image 2 (AFTER) and base your answer strictly on visually observable evidence.\n"
-            "Format your response with a direct one-sentence answer followed by 2-3 supporting bullet points.\n\n"
+            "Respond in plain text (no code blocks or tables) with a direct one-sentence answer followed by 2-3 supporting bullet points using '- '.\n\n"
             f"Question: {query}\n"
             "Answer:"
         )
@@ -1049,7 +1053,7 @@ def optsar_analyze(
         f"(direct two-sensor overlap where both agree: {buildup_both_pct}%)\n"
         f"- Target focus: {targets}.{query_context}\n\n"
         "Note: 'combined estimate' is the fused total, while 'two-sensor overlap' is the subset where both sensors agree — do not confuse them.\n"
-        "Format your response cleanly in Markdown as concise bullet points:\n"
+        "Respond in plain text as concise bullet points (no code blocks or tables, and do not guess country names or climate zones):\n"
         "- **Sensor Contributions:** How optical reflectance and SAR backscatter/roughness complement each other here.\n"
         "- **Water Bodies:** Where water appears and its combined vs. two-sensor overlap percentage.\n"
         "- **Built-Up Areas:** Where urban/built-up structures appear and their combined vs. two-sensor overlap percentage.\n"

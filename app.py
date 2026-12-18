@@ -274,6 +274,36 @@ def _split_sentences(text: str) -> list[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
+def _sanitize_vlm_text(raw_text: str) -> str:
+    """Clean stray code fences, malformed pipe-table fragments, and empty list markers from VLM text."""
+    text = (raw_text or "").strip()
+    if not text:
+        return ""
+    # Strip triple-backtick code fences (e.g. ```markdown or ```) that render as broken empty code boxes
+    text = re.sub(r"```[a-zA-Z0-9_-]*", "", text)
+
+    cleaned_lines: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if cleaned_lines and cleaned_lines[-1] != "":
+                cleaned_lines.append("")
+            continue
+        # Drop malformed table separator / degenerate pipe-table lines (e.g. "---|--- land cover | ...")
+        if re.search(r"-{2,}\s*\|\s*-{2,}", line):
+            continue
+        if line.count("|") >= 2 and not (line.startswith("|") and line.endswith("|")):
+            continue
+        # Drop empty dangling list markers or lone backticks (e.g. "2.", "2. `", "`", "-")
+        if re.match(r"^(?:\d+\.|[-*•>])?\s*`*\s*$", line):
+            continue
+        # Collapse immediate duplicate phrases (e.g. "arable land arable land")
+        line = re.sub(r"\b(\w+(?:\s+\w+)?)\s+\1\b", r"\1", line, flags=re.IGNORECASE)
+        cleaned_lines.append(line)
+
+    return "\n".join(cleaned_lines).strip()
+
+
 def _format_structured_output(
     raw_text: str,
     task: str,
@@ -284,7 +314,7 @@ def _format_structured_output(
     stats: dict[str, Any],
 ) -> str:
     """Format VLM/tool text into clean structured Markdown (never a plain paragraph wall)."""
-    clean_text = (raw_text or "").strip().replace("~", r"\~")
+    clean_text = _sanitize_vlm_text(raw_text).replace("~", r"\~")
     task_label = _TASK_LABELS.get(task, task.replace("_", " ").title())
     conf_pct = round(max(0.0, min(1.0, float(confidence))) * 100.0, 1)
 
