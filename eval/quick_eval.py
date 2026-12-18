@@ -77,11 +77,27 @@ def _compute_bleu_score(prediction: str, reference: str) -> float:
     return float(min(1.0, max(0.0, bp * geo_mean)))
 
 
+def _strip_leading_markdown(text: str) -> str:
+    """Strip leading Markdown headings, bullets, blockquotes, and emphasis markers."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    # Skip standalone Markdown headings like "### Direct Answer" when followed by content
+    while len(lines) > 1 and re.match(r"^#{1,6}\s+", lines[0]):
+        lines.pop(0)
+    first = lines[0]
+    first = re.sub(r"^(?:[-*+•]\s+|>\s+|\d+\.\s+|#{1,6}\s+)+", "", first).strip()
+    first = re.sub(r"^[\*_`]+", "", first).strip()
+    first = re.sub(r"^(?:direct\s+)?answer\s*:\s*", "", first).strip()
+    first = re.sub(r"^[\*_`]+", "", first).strip()
+    return first
+
+
 def _score_vqa_answer(prediction: str, reference: str, labels: list[str] | None = None) -> float:
     """Score a VQA prediction against its ground-truth answer and CORINE labels.
 
     - For yes/no questions (reference starts with 'yes' or 'no'): checks exact
-      polarity match at the start of the response.
+      polarity match at the start of the response (tolerating leading Markdown).
     - For open land-cover questions: computes recall of ground-truth class keywords.
     """
     pred_norm = prediction.lower().strip()
@@ -91,10 +107,12 @@ def _score_vqa_answer(prediction: str, reference: str, labels: list[str] | None 
     if pred_norm.startswith("[mock]"):
         pred_norm = pred_norm[len("[mock]"):].strip()
 
+    pred_lead = _strip_leading_markdown(pred_norm)
+
     if ref_norm.startswith("yes"):
-        return 1.0 if re.match(r"^(yes|there is|there are|detected|present)\b", pred_norm) else 0.0
+        return 1.0 if re.match(r"^(yes|there is|there are|detected|present)\b", pred_lead) else 0.0
     if ref_norm.startswith("no"):
-        return 1.0 if re.match(r"^(no|none|not|absent|there is no|there are no)\b", pred_norm) else 0.0
+        return 1.0 if re.match(r"^(no|none|not|absent|there is no|there are no)\b", pred_lead) else 0.0
 
     # Open land-cover / multi-label question: keyword recall over labels or reference tokens
     if labels:

@@ -21,6 +21,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 from collections import deque
@@ -73,7 +74,7 @@ def reset_agent() -> None:
     global _agent_singleton
     _agent_singleton = None
 
-# Preset demonstration queries
+# Preset demonstration queries & sample demo assets
 EXAMPLE_QUERIES = [
     "Describe the land-cover and major objects visible in this image.",
     "What changed between these two dates, and where did the change occur?",
@@ -82,6 +83,333 @@ EXAMPLE_QUERIES = [
     "Is there water or standing floodwater present in this scene?",
     "Provide a detailed description of terrain features and vegetation distribution.",
 ]
+
+DEMO_DIR = Path(__file__).resolve().parent / "demo"
+
+_TASK_LABELS = {
+    "vqa": "Single-Image Visual QA",
+    "caption": "Remote-Sensing Scene Caption",
+    "change_analyze": "Bi-Temporal Change Analysis",
+    "optsar_analyze": "Optical–SAR Multi-Sensor Fusion",
+    "conflict_error": "Input / Query Conflict",
+    "error": "Execution Error",
+}
+
+_CUSTOM_HUD_CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@600;700&display=swap');
+
+.gradio-container {
+    background: radial-gradient(circle at 15% 0%, #0f1c36 0%, #090d16 48%, #05080f 100%) !important;
+    color: #e2e8f0 !important;
+    font-family: 'Inter', system-ui, sans-serif !important;
+    max-width: 1400px !important;
+    margin: 0 auto !important;
+}
+.sq-hero {
+    background: linear-gradient(135deg, rgba(15, 23, 42, 0.92), rgba(11, 19, 36, 0.96));
+    border: 1px solid rgba(0, 229, 255, 0.28);
+    border-radius: 12px;
+    padding: 1.15rem 1.5rem;
+    margin-bottom: 0.75rem;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    box-shadow: 0 8px 28px -8px rgba(0, 229, 255, 0.16);
+}
+.sq-hero-title {
+    font-family: 'Space Grotesk', sans-serif;
+    font-size: 1.6rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: #f8fafc;
+    margin: 0;
+}
+.sq-hero-sub {
+    color: #94a3b8;
+    font-size: 0.9rem;
+    margin: 0.25rem 0 0 0;
+}
+.sq-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    align-items: center;
+}
+.sq-pill {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.72rem;
+    padding: 0.28rem 0.65rem;
+    border-radius: 6px;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+.sq-pill-live {
+    background: rgba(16, 185, 129, 0.14);
+    border: 1px solid rgba(16, 185, 129, 0.45);
+    color: #34d399;
+}
+.sq-pill-opt {
+    background: rgba(0, 229, 255, 0.12);
+    border: 1px solid rgba(0, 229, 255, 0.35);
+    color: #67e8f9;
+}
+.sq-pill-sar {
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.38);
+    color: #fbbf24;
+}
+.sq-panel {
+    background: rgba(15, 23, 42, 0.72) !important;
+    border: 1px solid rgba(51, 65, 85, 0.75) !important;
+    border-radius: 12px !important;
+    padding: 1rem !important;
+}
+.sq-section-hdr {
+    font-family: 'Space Grotesk', sans-serif;
+    font-size: 1.05rem;
+    font-weight: 600;
+    color: #38bdf8;
+    border-bottom: 1px solid rgba(51, 65, 85, 0.8);
+    padding-bottom: 0.4rem;
+    margin-bottom: 0.65rem;
+}
+.sq-answer-card {
+    background: rgba(10, 15, 28, 0.88) !important;
+    border: 1px solid rgba(56, 189, 248, 0.32) !important;
+    border-radius: 10px !important;
+    padding: 1.1rem 1.25rem !important;
+}
+.sq-answer-card h3 {
+    font-family: 'Space Grotesk', sans-serif !important;
+    color: #67e8f9 !important;
+    margin-top: 0 !important;
+    font-size: 1.15rem !important;
+}
+.sq-answer-card h4 {
+    color: #e2e8f0 !important;
+    font-size: 0.96rem !important;
+    margin: 0.8rem 0 0.35rem 0 !important;
+}
+.sq-answer-card blockquote {
+    border-left: 3px solid #00e5ff !important;
+    background: rgba(0, 229, 255, 0.08) !important;
+    padding: 0.55rem 0.9rem !important;
+    border-radius: 0 8px 8px 0 !important;
+    color: #f1f5f9 !important;
+    margin: 0.6rem 0 !important;
+}
+.sq-answer-card ul, .sq-answer-card ol {
+    margin: 0.35rem 0 0.65rem 1.2rem !important;
+    line-height: 1.6 !important;
+}
+.sq-answer-card li {
+    margin: 0.25rem 0 !important;
+    color: #cbd5e1 !important;
+}
+.sq-answer-card table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+    margin: 0.6rem 0 !important;
+    font-size: 0.86rem !important;
+}
+.sq-answer-card th {
+    background: rgba(30, 41, 59, 0.95) !important;
+    color: #93c5fd !important;
+    text-align: left !important;
+    padding: 0.45rem 0.65rem !important;
+    border-bottom: 1px solid #334155 !important;
+}
+.sq-answer-card td {
+    padding: 0.45rem 0.65rem !important;
+    border-bottom: 1px solid rgba(51, 65, 85, 0.6) !important;
+    color: #e2e8f0 !important;
+}
+.gradio-container code,
+.prose code,
+.sq-panel code,
+.sq-answer-card code {
+    background-color: #1e293b !important;
+    background: #1e293b !important;
+    color: #67e8f9 !important;
+    border: 1px solid #334155 !important;
+    padding: 0.12rem 0.4rem !important;
+    border-radius: 5px !important;
+    font-family: 'JetBrains Mono', monospace !important;
+    font-size: 0.85em !important;
+}
+.gradio-container pre,
+.gradio-container pre code {
+    background: #0b1120 !important;
+    color: #e2e8f0 !important;
+    border: 1px solid #334155 !important;
+}
+.sq-panel table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+    font-size: 0.86rem !important;
+}
+.sq-panel th {
+    background: #1e293b !important;
+    color: #93c5fd !important;
+    text-align: left !important;
+    padding: 0.45rem 0.65rem !important;
+    border-bottom: 1px solid #334155 !important;
+}
+.sq-panel td {
+    padding: 0.45rem 0.65rem !important;
+    border-bottom: 1px solid rgba(51, 65, 85, 0.6) !important;
+    color: #e2e8f0 !important;
+}
+</style>
+"""
+_RAW_HUD_CSS = _CUSTOM_HUD_CSS.replace("<style>", "").replace("</style>", "").strip()
+
+
+def _split_sentences(text: str) -> list[str]:
+    """Split a paragraph into clean sentences without breaking decimal numbers."""
+    parts = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\[])", text.strip())
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _format_structured_output(
+    raw_text: str,
+    task: str,
+    confidence: float,
+    latency_s: float,
+    vlm_backend: str,
+    is_mock: bool,
+    stats: dict[str, Any],
+) -> str:
+    """Format VLM/tool text into clean structured Markdown (never a plain paragraph wall)."""
+    clean_text = (raw_text or "").strip().replace("~", r"\~")
+    task_label = _TASK_LABELS.get(task, task.replace("_", " ").title())
+    conf_pct = round(max(0.0, min(1.0, float(confidence))) * 100.0, 1)
+
+    lines: list[str] = [
+        f"### {task_label}",
+        f"**Confidence:** `{conf_pct}%` &nbsp;|&nbsp; **Latency:** `{latency_s}s` &nbsp;|&nbsp; **Backend:** `{vlm_backend}`{' *(mock)*' if is_mock else ''}",
+    ]
+
+    if is_mock:
+        lines.append(
+            "> **Simulated Mock VLM Mode:** Outputs are deterministic placeholders "
+            "(`SATQUERY_MOCK_VLM=1`). Run Ollama (`ollama pull qwen2.5vl:3b`) or GPU `transformers` for real inference."
+        )
+
+    # Format body: preserve existing structured Markdown lists/headings, or convert prose paragraphs into structured summary + bullets
+    has_markdown_structure = any(
+        ln.lstrip().startswith(("- ", "* ", "#", "> ", "1.", "2.", "3."))
+        for ln in clean_text.splitlines()
+    )
+
+    if not clean_text:
+        lines.append("> No response text generated.")
+    elif has_markdown_structure:
+        lines.append(clean_text)
+    else:
+        sentences = _split_sentences(clean_text)
+        if len(sentences) <= 1:
+            lines.append(f"#### Direct Answer\n> {clean_text}")
+        else:
+            lines.append(f"#### Key Finding\n> {sentences[0]}")
+            obs_lines = ["#### Detailed Observations", *[f"- {s}" for s in sentences[1:]]]
+            lines.append("\n".join(obs_lines))
+
+    # Add quantitative geospatial metrics table when present
+    metric_rows: list[tuple[str, str]] = []
+    metric_specs = [
+        ("change_pct", "Changed Area", lambda v: f"{v}%"),
+        ("changed_pixels", "Changed Pixels", lambda v: f"{v:,}"),
+        ("threshold_used", "Change Threshold", lambda v: f"{v}"),
+        ("water_pct", "Water Coverage (Fused)", lambda v: f"{v}%"),
+        ("water_both_pct", "Water (2-Sensor Overlap)", lambda v: f"{v}%"),
+        ("water_agreement_ratio", "Water Sensor Agreement", lambda v: f"{round(float(v) * 100, 1)}%"),
+        ("built_up_pct", "Built-Up Coverage (Fused)", lambda v: f"{v}%"),
+        ("built_up_both_pct", "Built-Up (2-Sensor Overlap)", lambda v: f"{v}%"),
+        ("built_up_agreement_ratio", "Built-Up Sensor Agreement", lambda v: f"{round(float(v) * 100, 1)}%"),
+    ]
+    for key, label, fmt in metric_specs:
+        if key in stats and stats[key] is not None:
+            metric_rows.append((label, fmt(stats[key])))
+
+    if stats.get("dates"):
+        metric_rows.append(("Acquisition Dates", " → ".join(str(d) for d in stats["dates"] if d)))
+
+    if metric_rows:
+        table_lines = [
+            "#### Quantitative Geospatial Metrics",
+            "| Metric | Value |",
+            "| :--- | :--- |",
+            *[f"| {label} | `{val}` |" for label, val in metric_rows],
+        ]
+        lines.append("\n".join(table_lines))
+
+    return "\n\n".join(lines)
+
+
+def _format_trace_summary(
+    trace: dict[str, Any],
+    vlm_backend: str,
+    is_mock: bool,
+    stats: dict[str, Any],
+) -> str:
+    """Format execution summary and extracted metrics as structured Markdown tables."""
+    val_passed = bool(trace.get("validation", {}).get("passed"))
+    lines = [
+        "| Execution Property | Value |",
+        "| :--- | :--- |",
+        f"| **Selected Task** | `{trace.get('task', 'N/A')}` |",
+        f"| **VLM Backend** | `{vlm_backend}`{' *(mock)*' if is_mock else ''} |",
+        f"| **Total Latency** | `{trace.get('latency_s', 0.0)}s` |",
+        f"| **Validation Status** | `{'Passed' if val_passed else 'Failed'}` |",
+    ]
+    if stats:
+        scalar_items = [(k, v) for k, v in stats.items() if isinstance(v, (int, float, str, bool))]
+        if scalar_items:
+            lines.append("")
+            lines.append("**Extracted Metrics:**")
+            for k, v in scalar_items:
+                lines.append(f"- `{k}`: `{v}`")
+    return "\n".join(lines)
+
+
+def _load_demo_preset(preset: str) -> tuple[str | None, str | None, str, str, str, str]:
+    """Load bundled demo images and matching prompt for 1-click testing."""
+    presets = {
+        "single": (
+            str(DEMO_DIR / "single_optical.png"),
+            None,
+            "single",
+            "optical",
+            "auto",
+            EXAMPLE_QUERIES[0],
+        ),
+        "bitemporal": (
+            str(DEMO_DIR / "bitemporal_before.png"),
+            str(DEMO_DIR / "bitemporal_after.png"),
+            "bitemporal",
+            "optical",
+            "optical",
+            EXAMPLE_QUERIES[1],
+        ),
+        "optsar": (
+            str(DEMO_DIR / "optsar_optical.png"),
+            str(DEMO_DIR / "optsar_sar.png"),
+            "optical_sar",
+            "optical",
+            "sar",
+            EXAMPLE_QUERIES[2],
+        ),
+    }
+    f1, f2, mode, mod1, mod2, q = presets[preset]
+    if f1 and not Path(f1).exists():
+        f1 = None
+    if f2 and not Path(f2).exists():
+        f2 = None
+    return f1, f2, mode, mod1, mod2, q
 
 
 def _extract_file_path(file_obj: Any) -> str | None:
@@ -135,13 +463,14 @@ def check_compatibility(
         val_result = validate_inputs(images, mode=safe_mode)
 
         status = "PASSED" if val_result["passed"] else "FAILED"
-        status_color = "#16a34a" if val_result["passed"] else "#dc2626"
+        status_color = "#34d399" if val_result["passed"] else "#f87171"
+        border_bg = "rgba(16, 185, 129, 0.10)" if val_result["passed"] else "rgba(239, 68, 68, 0.10)"
         inferred_mode = html.escape(str(val_result.get("inferred_mode", mode)))
 
         lines = [
-            f"<div style='border-left: 4px solid {status_color}; padding: 0.5rem 1rem; background: #f8fafc; color: #0f172a; border-radius: 4px;'>",
-            f"<h4 style='margin: 0; color: {status_color};'>Compatibility Pre-Check: {status} (Mode: {inferred_mode})</h4>",
-            "<ul style='margin: 0.5rem 0 0 0; padding-left: 1.25rem; font-size: 0.875rem; color: #1e293b;'>",
+            f"<div style='border: 1px solid {status_color}; border-left: 4px solid {status_color}; padding: 0.75rem 1rem; background: {border_bg}; color: #e2e8f0; border-radius: 8px;'>",
+            f"<h4 style='margin: 0; color: {status_color}; font-family: \"Space Grotesk\", sans-serif; font-size: 0.95rem;'>Compatibility Pre-Check: {status} &nbsp;|&nbsp; Mode: <code>{inferred_mode}</code></h4>",
+            "<ul style='margin: 0.5rem 0 0 0; padding-left: 1.25rem; font-size: 0.85rem; color: #cbd5e1;'>",
         ]
 
         for img in images:
@@ -158,7 +487,7 @@ def check_compatibility(
         return "".join(lines)
 
     except Exception as e:
-        return f"<div style='color: #dc2626;'>Error reading file: {html.escape(str(e))}</div>"
+        return f"<div style='padding: 0.75rem 1rem; border-left: 4px solid #f87171; background: rgba(239, 68, 68, 0.10); color: #fca5a5; border-radius: 8px;'>Error reading file: {html.escape(str(e))}</div>"
 
 
 def analyze_query(
@@ -231,9 +560,7 @@ def analyze_query(
 
         result = agent.run(**run_kwargs)
 
-        answer_text = result.get("text", "")
-        # Escape tildes so Gradio's GFM Markdown parser doesn't turn '~144,088 ... ~112,800' into strikethrough
-        answer_text = answer_text.replace("~", r"\~")
+        raw_answer = result.get("text", "")
         confidence = float(result.get("confidence", 0.0))
         overlay_path = result.get("overlay")
 
@@ -260,31 +587,32 @@ def analyze_query(
         stats = result.get("stats", {})
         vlm_backend = outputs_meta.get("vlm_backend") or stats.get("vlm_backend") or "unknown"
         is_mock = bool(outputs_meta.get("mock") or stats.get("vlm_mock"))
+        task_name = str(trace.get("task") or result.get("task") or "vqa")
+        latency_s = float(trace.get("latency_s", 0.0))
 
-        if is_mock:
-            answer_text = (
-                "> **Warning — Simulated Mock VLM Mode:** Outputs are placeholders "
-                "(`SATQUERY_MOCK_VLM=1`). Run Ollama (`ollama pull qwen2.5vl:3b`) for real local inference.\n\n"
-                + answer_text
-            )
+        answer_text = _format_structured_output(
+            raw_text=raw_answer,
+            task=task_name,
+            confidence=confidence,
+            latency_s=latency_s,
+            vlm_backend=str(vlm_backend),
+            is_mock=is_mock,
+            stats=stats,
+        )
 
-        summary_lines = [
-            f"**Selected Task:** `{trace.get('task', 'N/A')}`",
-            f"**VLM Backend:** `{vlm_backend}`{' *(mock)*' if is_mock else ''}",
-            f"**Latency:** `{trace.get('latency_s', 0.0)}s`",
-            f"**Validation:** `{'Passed' if trace.get('validation', {}).get('passed') else 'Failed'}`",
-        ]
-        if stats:
-            summary_lines.append("**Extracted Metrics:**")
-            for k, v in stats.items():
-                if isinstance(v, (int, float, str, bool)):
-                    summary_lines.append(f"- {k}: `{v}`")
+        summary_text = _format_trace_summary(
+            trace=trace,
+            vlm_backend=str(vlm_backend),
+            is_mock=is_mock,
+            stats=stats,
+        )
 
-        summary_text = "\n\n".join(summary_lines)
-
-        # Export report & trace files for download
+        # Export report & trace files for download (embed structured text in HTML report too)
+        report_trace = dict(trace)
+        if isinstance(trace.get("outputs"), dict):
+            report_trace["outputs"] = {**trace["outputs"], "text": answer_text}
         report_html_path = out_dir / "satquery_report.html"
-        generate_html_report(trace, report_html_path, preview_image_path=preview_path)
+        generate_html_report(report_trace, report_html_path, preview_image_path=preview_path)
 
         trace_json_path = out_dir / "trace.json"
         export_json_trace(trace, trace_json_path)
@@ -310,12 +638,44 @@ def analyze_query(
 
 
 def get_theme():
-    """Return the Gradio UI theme used by SatQuery AI."""
+    """Return the Orbital Telemetry HUD Gradio theme used by SatQuery AI."""
     import gradio as gr
 
-    return gr.themes.Soft(
-        primary_hue="blue",
-        secondary_hue="slate",
+    return gr.themes.Base(
+        primary_hue="cyan",
+        secondary_hue="amber",
+        neutral_hue="slate",
+    ).set(
+        body_background_fill="#070b14",
+        body_background_fill_dark="#070b14",
+        body_text_color="#e2e8f0",
+        body_text_color_dark="#e2e8f0",
+        background_fill_primary="#0f172a",
+        background_fill_primary_dark="#0f172a",
+        background_fill_secondary="#172033",
+        background_fill_secondary_dark="#172033",
+        code_background_fill="#1e293b",
+        code_background_fill_dark="#1e293b",
+        block_background_fill="#0f172a",
+        block_background_fill_dark="#0f172a",
+        block_border_color="#1e293b",
+        block_border_color_dark="#1e293b",
+        block_label_text_color="#94a3b8",
+        block_label_text_color_dark="#94a3b8",
+        block_title_text_color="#f8fafc",
+        block_title_text_color_dark="#f8fafc",
+        input_background_fill="#0b1120",
+        input_background_fill_dark="#0b1120",
+        input_border_color="#334155",
+        input_border_color_dark="#334155",
+        table_text_color="#e2e8f0",
+        table_text_color_dark="#e2e8f0",
+        button_primary_background_fill="#00e5ff",
+        button_primary_background_fill_hover="#38bdf8",
+        button_primary_text_color="#030712",
+        button_secondary_background_fill="#1e293b",
+        button_secondary_background_fill_hover="#334155",
+        button_secondary_text_color="#e2e8f0",
     )
 
 
@@ -327,29 +687,60 @@ def _theme_in_launch(gr_module: Any) -> bool:
         return False
 
 
+def _css_in_launch(gr_module: Any) -> bool:
+    """Return True on Gradio 6+, where `css` belongs on `launch()` rather than `Blocks()`."""
+    try:
+        return "css" in inspect.signature(gr_module.Blocks.launch).parameters
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
 def build_app():
-    """Construct Gradio Interface."""
+    """Construct Gradio Interface with Orbital Telemetry HUD layout and structured outputs."""
     import gradio as gr
 
     blocks_kwargs: dict[str, Any] = {"title": "SatQuery AI — Remote Sensing Assistant"}
     if not _theme_in_launch(gr):
         blocks_kwargs["theme"] = get_theme()
+    if not _css_in_launch(gr):
+        blocks_kwargs["css"] = _RAW_HUD_CSS
 
     with gr.Blocks(**blocks_kwargs) as demo:
-        gr.Markdown(
-            """
-            # 🛰️ SatQuery AI — Agentic Remote Sensing Assistant
-            **Analyze Optical, Multispectral, and Synthetic Aperture Radar (SAR) Earth Observation Imagery**
+        gr.HTML(
+            _CUSTOM_HUD_CSS
+            + """
+            <div class="sq-hero">
+              <div>
+                <h1 class="sq-hero-title">🛰️ SatQuery AI — Orbital Telemetry Console</h1>
+                <p class="sq-hero-sub">Agentic Vision-Language Intelligence for Optical, Multispectral &amp; SAR Earth Observation</p>
+              </div>
+              <div class="sq-badges">
+                <span class="sq-pill sq-pill-live">● SYSTEM ONLINE</span>
+                <span class="sq-pill sq-pill-opt">OPTICAL / S2</span>
+                <span class="sq-pill sq-pill-sar">SAR / S1</span>
+              </div>
+            </div>
             """
         )
 
-        with gr.Row():
-            # Left Column: Inputs & Compatibility
-            with gr.Column(scale=1):
-                gr.Markdown("### 1. Upload Imagery")
+        with gr.Row(equal_height=False):
+            # Left Column: Inputs, Demo Presets & Compatibility
+            with gr.Column(scale=5, elem_classes=["sq-panel"]):
+                gr.HTML("<div class='sq-section-hdr'>1. Imagery Ingestion &amp; Telemetry Pre-Check</div>")
                 with gr.Row():
-                    file1 = gr.File(label="Image 1 (Base / Earlier / Optical)", file_types=[".tif", ".tiff", ".png", ".jpg", ".jpeg"])
-                    file2 = gr.File(label="Image 2 (Later / SAR)", file_types=[".tif", ".tiff", ".png", ".jpg", ".jpeg"])
+                    file1 = gr.File(
+                        label="Image 1 (Base / Earlier / Optical)",
+                        file_types=[".tif", ".tiff", ".png", ".jpg", ".jpeg"],
+                    )
+                    file2 = gr.File(
+                        label="Image 2 (Later / SAR — Optional)",
+                        file_types=[".tif", ".tiff", ".png", ".jpg", ".jpeg"],
+                    )
+
+                with gr.Row():
+                    btn_demo_single = gr.Button("Demo: Single Optical", size="sm")
+                    btn_demo_chg = gr.Button("Demo: Bi-Temporal Pair", size="sm")
+                    btn_demo_sar = gr.Button("Demo: Optical-SAR Pair", size="sm")
 
                 with gr.Row():
                     mode_dropdown = gr.Dropdown(
@@ -358,7 +749,7 @@ def build_app():
                         value="auto",
                     )
 
-                with gr.Accordion("Optional Per-File Tags & Metadata", open=False):
+                with gr.Accordion("Optional Per-File Modality Tags & Acquisition Dates", open=False):
                     with gr.Row():
                         modality1 = gr.Dropdown(label="Image 1 Modality", choices=["auto", "optical", "sar"], value="auto")
                         date1 = gr.Textbox(label="Date 1 (YYYY-MM-DD)", placeholder="e.g. 2023-01-15")
@@ -367,7 +758,11 @@ def build_app():
                         date2 = gr.Textbox(label="Date 2 (YYYY-MM-DD)", placeholder="e.g. 2023-08-20")
 
                 compat_box = gr.HTML(
-                    value="<div style='color: #64748b; font-size: 0.875rem;'>Upload images to preview format compatibility.</div>",
+                    value=(
+                        "<div style='padding: 0.75rem 1rem; border: 1px dashed #334155; border-radius: 8px; "
+                        "color: #94a3b8; font-size: 0.85rem;'>"
+                        "Upload GeoTIFF/PNG imagery or load a Demo Pair above to run format &amp; CRS validation.</div>"
+                    ),
                     label="Compatibility Status",
                 )
 
@@ -379,31 +774,36 @@ def build_app():
                         outputs=[compat_box],
                     )
 
-            # Right Column: Query & Outputs
-            with gr.Column(scale=1):
-                gr.Markdown("### 2. Natural Language Query")
+            # Right Column: Query & Structured Outputs
+            with gr.Column(scale=7, elem_classes=["sq-panel"]):
+                gr.HTML("<div class='sq-section-hdr'>2. Natural Language Query &amp; Structured Analysis</div>")
                 query_input = gr.Textbox(
                     label="Query",
-                    placeholder="Enter a remote-sensing question or click an example below...",
+                    placeholder="Ask about land cover, water presence, bi-temporal changes, or optical-SAR fusion...",
                     lines=2,
                 )
 
-                gr.Markdown("**Example Prompts:**")
                 with gr.Row():
                     btn_desc = gr.Button("Describe Scene", size="sm")
                     btn_chg = gr.Button("Change Analysis", size="sm")
                     btn_sar = gr.Button("Optical-SAR Fusion", size="sm")
                     btn_water = gr.Button("Water Detection", size="sm")
 
-                run_btn = gr.Button("🚀 Run SatQuery AI", variant="primary", size="lg")
+                run_btn = gr.Button("🚀 Run SatQuery Analysis", variant="primary", size="lg")
 
-                gr.Markdown("### 3. Analysis Results")
-                answer_output = gr.Markdown(label="Analysis Output")
-                conf_slider = gr.Slider(label="Confidence Score", minimum=0.0, maximum=1.0, value=0.0, interactive=False)
-                overlay_output = gr.Image(label="Visual Evidence Overlay", type="pil")
+                answer_output = gr.Markdown(
+                    value="*Upload imagery and run a query to view structured findings, observations, and geospatial metrics.*",
+                    label="Structured Analysis Output",
+                    elem_classes=["sq-answer-card"],
+                )
 
-                with gr.Accordion("Execution Summary & Trace", open=False):
-                    summary_output = gr.Markdown()
+                with gr.Row():
+                    with gr.Column(scale=3):
+                        overlay_output = gr.Image(label="Visual Evidence Overlay / Scene Preview", type="pil")
+                    with gr.Column(scale=2):
+                        conf_slider = gr.Slider(label="Confidence Score", minimum=0.0, maximum=1.0, value=0.0, interactive=False)
+                        with gr.Accordion("Execution Summary & Metrics Trace", open=True):
+                            summary_output = gr.Markdown()
 
                 with gr.Row():
                     if hasattr(gr, "DownloadButton"):
@@ -412,6 +812,20 @@ def build_app():
                     else:
                         download_html = gr.File(label="Download HTML Report", interactive=False)
                         download_json = gr.File(label="Download JSON Trace", interactive=False)
+
+        # Demo preset loaders
+        btn_demo_single.click(
+            fn=lambda: _load_demo_preset("single"),
+            outputs=[file1, file2, mode_dropdown, modality1, modality2, query_input],
+        )
+        btn_demo_chg.click(
+            fn=lambda: _load_demo_preset("bitemporal"),
+            outputs=[file1, file2, mode_dropdown, modality1, modality2, query_input],
+        )
+        btn_demo_sar.click(
+            fn=lambda: _load_demo_preset("optsar"),
+            outputs=[file1, file2, mode_dropdown, modality1, modality2, query_input],
+        )
 
         # Preset query button handlers
         btn_desc.click(fn=lambda: EXAMPLE_QUERIES[0], outputs=[query_input])
@@ -518,6 +932,8 @@ def main() -> None:
     }
     if _theme_in_launch(gr):
         launch_kwargs["theme"] = get_theme()
+    if _css_in_launch(gr):
+        launch_kwargs["css"] = _RAW_HUD_CSS
     demo.launch(**launch_kwargs)
 
 
