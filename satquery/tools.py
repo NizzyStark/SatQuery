@@ -146,15 +146,14 @@ def vqa(
     # Render image for the VLM
     pil_image = render_for_vlm(image_dict)
 
-    # Build prompt — frame it for remote-sensing context (plain text + simple bullets; UI handles HUD formatting)
+    # Build prompt — plain everyday English so anyone can understand the answer
     prompt = (
-        "You are an expert remote-sensing analyst. "
-        "Carefully examine surface features including water bodies (rivers, lakes, reservoirs, ponds, or standing water), "
-        "vegetation canopy, agricultural land, and built-up infrastructure. "
-        "Answer the following question in plain text (do not use code blocks or Markdown tables):\n"
-        "- Start with a clear one-sentence direct answer.\n"
-        "- Follow with 2-4 concise bullet points using '- ' detailing key visual evidence and spatial locations (e.g. upper-left, center, lower-right).\n"
-        "Report only visually observable surface features — do not guess country names, seasons, or climate zones.\n\n"
+        "Answer the following question about this satellite image in clear, simple everyday English that anyone can easily understand. "
+        "Avoid heavy technical jargon (use simple words like 'water', 'trees and greenery', 'farmland', 'buildings', and 'roads'). "
+        "Respond in plain text (no code blocks or Markdown tables):\n"
+        "- Start with one clear, direct answer sentence.\n"
+        "- Follow with 2-3 short bullet points using '- ' explaining what is visible and where (e.g. top-left, center, bottom-right).\n"
+        "Describe only what you can directly see — never guess country names, seasons, area in square meters, or climate zones.\n\n"
         f"Question: {question}\n"
         "Answer:"
     )
@@ -189,18 +188,19 @@ def vqa(
 
 _CAPTION_PROMPTS = {
     "brief": (
-        "You are an expert remote-sensing analyst. "
-        "Provide a brief one-sentence caption describing the main land-cover "
-        "types and notable features visible in this satellite/aerial image. "
-        "Describe only visually observable features without guessing country names, seasons, or climate zones."
+        "You are a helpful remote-sensing assistant. "
+        "Write one simple, easy-to-understand sentence describing the main things visible in this satellite image "
+        "(such as greenery, water, farmland, roads, or buildings). "
+        "Describe only what is visible — never guess country names, seasons, area in square meters, or climate zones."
     ),
     "detailed": (
-        "You are an expert remote-sensing analyst. "
-        "Describe this satellite/aerial image clearly in plain text (do not use code blocks or tables). "
-        "Start with one concise overview sentence, then provide 3-4 short bullet points using '- ' "
-        "covering visually observable land-cover types (vegetation, water bodies, built-up areas, roads, agriculture) "
-        "and their spatial locations (e.g. upper-left, center, bottom edge). "
-        "Report only what is directly visible — do not guess or invent country names, seasons, or climate zones."
+        "You are a helpful remote-sensing assistant. "
+        "Describe what is visible in this satellite image in simple, everyday English that anyone can easily understand. "
+        "Avoid heavy technical jargon (say 'farmland' instead of 'arable land', 'buildings and roads' instead of 'urban fabric', 'trees and greenery' instead of 'vegetation canopy'). "
+        "Write in plain text (no code blocks or tables): start with one clear summary sentence of the overall scene, "
+        "then write 3-4 short bullet points using '- ' explaining what appears in different parts of the image "
+        "(such as top-left, center, bottom-right) covering greenery, water, farms, roads, or buildings. "
+        "Describe only what is clearly visible — never guess country names, seasons, area in square meters, or climate zones."
     ),
 }
 
@@ -664,19 +664,20 @@ def change_analyze(
             "Carefully pay attention to the direction of change from Image 1 (BEFORE) to Image 2 (AFTER): "
             "explicitly distinguish features that disappeared or turned darker (e.g. bright ice/snow melting into dark open water) "
             "from features that appeared or turned brighter (e.g. new clouds, snow cover on land, clearing, or construction). "
-            "Report ONLY changes clearly visible between the two images without repeating points, and do not guess country names or climate zones.\n"
+            "Report ONLY changes clearly visible between the two images in simple, everyday English that anyone can understand. "
+            "Do not repeat points, and never guess country names, area in square meters, or climate zones.\n"
             "Respond in plain text (no code blocks or tables):\n"
-            "- Summary: One clear sentence stating the main temporal change.\n"
-            "- Key Changes: 2-4 concise bullet points using '- ' specifying what changed, direction (appeared/disappeared/increased/decreased), and spatial location."
+            "- Start with one clear summary sentence explaining the main change from Before to After.\n"
+            "- Follow with 2-4 short bullet points using '- ' explaining what appeared, disappeared, grew, or shrank and where it happened."
         )
     else:  # vqa mode
         vlm_prompt = (
-            "You are an expert remote-sensing change analyst. "
+            "You are a helpful remote-sensing assistant comparing two satellite images. "
             f"{t1_label} is the FIRST image and {t2_label} is the SECOND image. "
             f"Pixel-difference analysis detected change across approximately {change_pct}% of the scene. "
             f"{region_hint}{brightness_hint}"
-            "Pay careful attention to the direction from Image 1 (BEFORE) to Image 2 (AFTER) and base your answer strictly on visually observable evidence.\n"
-            "Respond in plain text (no code blocks or tables) with a direct one-sentence answer followed by 2-3 supporting bullet points using '- '.\n\n"
+            "Pay careful attention to the direction from Image 1 (BEFORE) to Image 2 (AFTER) and answer in clear, everyday English based only on what is visible.\n"
+            "Respond in plain text (no code blocks or tables) with one direct answer sentence followed by 2-3 short supporting bullet points using '- '.\n\n"
             f"Question: {query}\n"
             "Answer:"
         )
@@ -1053,11 +1054,12 @@ def optsar_analyze(
         f"(direct two-sensor overlap where both agree: {buildup_both_pct}%)\n"
         f"- Target focus: {targets}.{query_context}\n\n"
         "Note: 'combined estimate' is the fused total, while 'two-sensor overlap' is the subset where both sensors agree — do not confuse them.\n"
-        "Respond in plain text as concise bullet points (no code blocks or tables, and do not guess country names or climate zones):\n"
-        "- **Sensor Contributions:** How optical reflectance and SAR backscatter/roughness complement each other here.\n"
-        "- **Water Bodies:** Where water appears and its combined vs. two-sensor overlap percentage.\n"
-        "- **Built-Up Areas:** Where urban/built-up structures appear and their combined vs. two-sensor overlap percentage.\n"
-        "Keep each bullet crisp (1-2 sentences) and finish cleanly."
+        "Explain the results in clear, everyday English that anyone can understand (no code blocks or tables, and never guess country names, seasons, area in square meters, or climate zones).\n"
+        "Start with one clear summary sentence, then write 3 short bullet points using '- ':\n"
+        "- How Both Views Help: Briefly explain in plain words how the color photo and radar view complement each other here.\n"
+        "- Water: Where water appears and its combined vs. two-sensor overlap percentage.\n"
+        "- Buildings & Roads: Where built-up areas appear and their combined vs. two-sensor overlap percentage.\n"
+        "Keep each bullet short (1-2 sentences) and finish cleanly."
     )
 
     vlm_result = vlm_client.generate(

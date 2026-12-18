@@ -87,12 +87,26 @@ EXAMPLE_QUERIES = [
 DEMO_DIR = Path(__file__).resolve().parent / "demo"
 
 _TASK_LABELS = {
-    "vqa": "Single-Image Visual QA",
-    "caption": "Remote-Sensing Scene Caption",
-    "change_analyze": "Bi-Temporal Change Analysis",
-    "optsar_analyze": "Optical–SAR Multi-Sensor Fusion",
+    "vqa": "Image Q&A",
+    "caption": "Scene Overview",
+    "change_analyze": "Before vs. After Change Summary",
+    "optsar_analyze": "Optical + Radar Combined Analysis",
     "conflict_error": "Input / Query Conflict",
     "error": "Execution Error",
+}
+
+_SUMMARY_HEADINGS = {
+    "vqa": "Direct Answer",
+    "caption": "Quick Summary",
+    "change_analyze": "Main Change",
+    "optsar_analyze": "Quick Summary",
+}
+
+_DETAIL_HEADINGS = {
+    "vqa": "Key Details",
+    "caption": "What's Visible in This Scene",
+    "change_analyze": "What Changed",
+    "optsar_analyze": "Key Findings",
 }
 
 _CUSTOM_HUD_CSS = """
@@ -177,37 +191,48 @@ _CUSTOM_HUD_CSS = """
     margin-bottom: 0.65rem;
 }
 .sq-answer-card {
-    background: rgba(10, 15, 28, 0.88) !important;
-    border: 1px solid rgba(56, 189, 248, 0.32) !important;
-    border-radius: 10px !important;
-    padding: 1.1rem 1.25rem !important;
+    background: rgba(10, 15, 28, 0.90) !important;
+    border: 1px solid rgba(56, 189, 248, 0.34) !important;
+    border-radius: 12px !important;
+    padding: 1.25rem 1.4rem !important;
+    font-size: 0.96rem !important;
+    line-height: 1.72 !important;
 }
 .sq-answer-card h3 {
     font-family: 'Space Grotesk', sans-serif !important;
     color: #67e8f9 !important;
-    margin-top: 0 !important;
-    font-size: 1.15rem !important;
+    margin: 0 0 0.45rem 0 !important;
+    font-size: 1.25rem !important;
+    letter-spacing: -0.01em !important;
 }
 .sq-answer-card h4 {
-    color: #e2e8f0 !important;
-    font-size: 0.96rem !important;
-    margin: 0.8rem 0 0.35rem 0 !important;
+    color: #93c5fd !important;
+    font-family: 'Space Grotesk', sans-serif !important;
+    font-size: 0.86rem !important;
+    text-transform: uppercase !important;
+    letter-spacing: 0.06em !important;
+    margin: 1.05rem 0 0.45rem 0 !important;
 }
 .sq-answer-card blockquote {
     border-left: 3px solid #00e5ff !important;
-    background: rgba(0, 229, 255, 0.08) !important;
-    padding: 0.55rem 0.9rem !important;
+    background: rgba(0, 229, 255, 0.09) !important;
+    padding: 0.75rem 1.05rem !important;
     border-radius: 0 8px 8px 0 !important;
-    color: #f1f5f9 !important;
-    margin: 0.6rem 0 !important;
+    color: #f8fafc !important;
+    font-size: 1.0rem !important;
+    line-height: 1.65 !important;
+    margin: 0.4rem 0 0.85rem 0 !important;
 }
 .sq-answer-card ul, .sq-answer-card ol {
-    margin: 0.35rem 0 0.65rem 1.2rem !important;
-    line-height: 1.6 !important;
+    margin: 0.35rem 0 0.8rem 1.25rem !important;
+    line-height: 1.72 !important;
 }
 .sq-answer-card li {
-    margin: 0.25rem 0 !important;
-    color: #cbd5e1 !important;
+    margin: 0.4rem 0 !important;
+    color: #e2e8f0 !important;
+}
+.sq-answer-card li strong {
+    color: #f8fafc !important;
 }
 .sq-answer-card table {
     width: 100% !important;
@@ -304,6 +329,17 @@ def _sanitize_vlm_text(raw_text: str) -> str:
     return "\n".join(cleaned_lines).strip()
 
 
+def _format_bullet_item(item: str) -> str:
+    """Format a bullet item cleanly, bolding a short 'Label:' lead-in if present."""
+    cleaned = re.sub(r"^(?:[-*•]\s+|\d+\.\s+)", "", item.strip()).strip()
+    # Avoid double-bolding if already bolded
+    if not cleaned.startswith("**"):
+        m = re.match(r"^([A-Za-z][A-Za-z0-9 &/\-]{1,32}):\s+(.+)$", cleaned)
+        if m:
+            cleaned = f"**{m.group(1)}:** {m.group(2)}"
+    return f"- {cleaned}"
+
+
 def _format_structured_output(
     raw_text: str,
     task: str,
@@ -313,14 +349,16 @@ def _format_structured_output(
     is_mock: bool,
     stats: dict[str, Any],
 ) -> str:
-    """Format VLM/tool text into clean structured Markdown (never a plain paragraph wall)."""
+    """Format VLM/tool text into clean, easy-to-read structured Markdown."""
     clean_text = _sanitize_vlm_text(raw_text).replace("~", r"\~")
     task_label = _TASK_LABELS.get(task, task.replace("_", " ").title())
+    summary_hdr = _SUMMARY_HEADINGS.get(task, "Quick Summary")
+    detail_hdr = _DETAIL_HEADINGS.get(task, "Key Details")
     conf_pct = round(max(0.0, min(1.0, float(confidence))) * 100.0, 1)
 
     lines: list[str] = [
         f"### {task_label}",
-        f"**Confidence:** `{conf_pct}%` &nbsp;|&nbsp; **Latency:** `{latency_s}s` &nbsp;|&nbsp; **Backend:** `{vlm_backend}`{' *(mock)*' if is_mock else ''}",
+        f"**Confidence:** `{conf_pct}%` &nbsp;•&nbsp; **Response Time:** `{latency_s}s` &nbsp;•&nbsp; **Engine:** `{vlm_backend}`{' *(mock)*' if is_mock else ''}",
     ]
 
     if is_mock:
@@ -329,36 +367,50 @@ def _format_structured_output(
             "(`SATQUERY_MOCK_VLM=1`). Run Ollama (`ollama pull qwen2.5vl:3b`) or GPU `transformers` for real inference."
         )
 
-    # Format body: preserve existing structured Markdown lists/headings, or convert prose paragraphs into structured summary + bullets
-    has_markdown_structure = any(
-        ln.lstrip().startswith(("- ", "* ", "#", "> ", "1.", "2.", "3."))
-        for ln in clean_text.splitlines()
-    )
-
     if not clean_text:
         lines.append("> No response text generated.")
-    elif has_markdown_structure:
-        lines.append(clean_text)
     else:
-        sentences = _split_sentences(clean_text)
-        if len(sentences) <= 1:
-            lines.append(f"#### Direct Answer\n> {clean_text}")
-        else:
-            lines.append(f"#### Key Finding\n> {sentences[0]}")
-            obs_lines = ["#### Detailed Observations", *[f"- {s}" for s in sentences[1:]]]
-            lines.append("\n".join(obs_lines))
+        raw_lines = [ln.strip() for ln in clean_text.splitlines() if ln.strip()]
+        is_bullet = lambda s: bool(re.match(r"^(?:[-*•]\s+|\d+\.\s+)", s))
+        bullet_lines = [ln for ln in raw_lines if is_bullet(ln)]
+        prose_lines = [ln for ln in raw_lines if not is_bullet(ln) and not ln.startswith("#")]
 
-    # Add quantitative geospatial metrics table when present
+        if prose_lines and bullet_lines:
+            # Ideal VLM output: opening summary sentence(s) + supporting bullets
+            summary_text = " ".join(ln.lstrip("> ").strip() for ln in prose_lines)
+            lines.append(f"#### {summary_hdr}\n> {summary_text}")
+            lines.append("\n".join([f"#### {detail_hdr}", *[_format_bullet_item(b) for b in bullet_lines]]))
+        elif bullet_lines:
+            # Bullet-only output: promote explicit Summary/Overview bullet or render all bullets cleanly
+            formatted_bullets = [_format_bullet_item(b) for b in bullet_lines]
+            first_plain = re.sub(r"^- (?:\*\*)?(?:Summary|Overview|Direct Answer)(?:\*\*)?:\s*", "", formatted_bullets[0], flags=re.IGNORECASE)
+            if first_plain != formatted_bullets[0] and len(formatted_bullets) > 1:
+                lines.append(f"#### {summary_hdr}\n> {first_plain.lstrip('* ')}")
+                lines.append("\n".join([f"#### {detail_hdr}", *formatted_bullets[1:]]))
+            else:
+                lines.append("\n".join([f"#### {detail_hdr}", *formatted_bullets]))
+        else:
+            # Plain prose paragraph(s): highlight sentence 1 as summary, turn rest into readable bullets
+            full_prose = " ".join(ln.lstrip("> ").strip() for ln in prose_lines)
+            sentences = _split_sentences(full_prose)
+            if len(sentences) <= 1:
+                lines.append(f"#### {summary_hdr}\n> {full_prose}")
+            else:
+                lines.append(f"#### {summary_hdr}\n> {sentences[0]}")
+                obs_lines = [f"#### {detail_hdr}", *[_format_bullet_item(s) for s in sentences[1:]]]
+                lines.append("\n".join(obs_lines))
+
+    # Add quantitative metrics table when present (change detection / optical-SAR fusion)
     metric_rows: list[tuple[str, str]] = []
     metric_specs = [
-        ("change_pct", "Changed Area", lambda v: f"{v}%"),
+        ("change_pct", "Area That Changed", lambda v: f"{v}%"),
         ("changed_pixels", "Changed Pixels", lambda v: f"{v:,}"),
-        ("threshold_used", "Change Threshold", lambda v: f"{v}"),
-        ("water_pct", "Water Coverage (Fused)", lambda v: f"{v}%"),
-        ("water_both_pct", "Water (2-Sensor Overlap)", lambda v: f"{v}%"),
+        ("threshold_used", "Detection Sensitivity", lambda v: f"{v}"),
+        ("water_pct", "Estimated Water Coverage", lambda v: f"{v}%"),
+        ("water_both_pct", "Water Confirmed by Both Sensors", lambda v: f"{v}%"),
         ("water_agreement_ratio", "Water Sensor Agreement", lambda v: f"{round(float(v) * 100, 1)}%"),
-        ("built_up_pct", "Built-Up Coverage (Fused)", lambda v: f"{v}%"),
-        ("built_up_both_pct", "Built-Up (2-Sensor Overlap)", lambda v: f"{v}%"),
+        ("built_up_pct", "Estimated Built-Up Coverage", lambda v: f"{v}%"),
+        ("built_up_both_pct", "Built-Up Confirmed by Both Sensors", lambda v: f"{v}%"),
         ("built_up_agreement_ratio", "Built-Up Sensor Agreement", lambda v: f"{round(float(v) * 100, 1)}%"),
     ]
     for key, label, fmt in metric_specs:
@@ -366,12 +418,12 @@ def _format_structured_output(
             metric_rows.append((label, fmt(stats[key])))
 
     if stats.get("dates"):
-        metric_rows.append(("Acquisition Dates", " → ".join(str(d) for d in stats["dates"] if d)))
+        metric_rows.append(("Image Dates", " → ".join(str(d) for d in stats["dates"] if d)))
 
     if metric_rows:
         table_lines = [
-            "#### Quantitative Geospatial Metrics",
-            "| Metric | Value |",
+            "#### Measured Scene Numbers",
+            "| Measurement | Value |",
             "| :--- | :--- |",
             *[f"| {label} | `{val}` |" for label, val in metric_rows],
         ]
@@ -650,7 +702,7 @@ def analyze_query(
         return (
             answer_text,
             overlay_img,
-            confidence,
+            round(confidence, 2),
             summary_text,
             str(report_html_path),
             str(trace_json_path),
@@ -906,6 +958,12 @@ def main() -> None:
         help="Path to a PEFT LoRA adapter directory (e.g. /content/drive/MyDrive/SatQuery_Cache/lora_adapter_7b)",
     )
     parser.add_argument(
+        "--adapter-scale",
+        type=float,
+        default=None,
+        help="Scale LoRA adapter strength (e.g. 0.25 blends domain tuning without rigid dataset templates; 0 disables)",
+    )
+    parser.add_argument(
         "--no-adapter",
         action="store_true",
         help="Disable auto-loading models/lora_adapter (use clean base model weights)",
@@ -930,6 +988,8 @@ def main() -> None:
         os.environ["SATQUERY_MODEL"] = args.model
     if args.adapter:
         os.environ["SATQUERY_ADAPTER"] = args.adapter
+    if args.adapter_scale is not None:
+        os.environ["SATQUERY_ADAPTER_SCALE"] = str(args.adapter_scale)
     if args.no_adapter:
         os.environ["SATQUERY_DISABLE_ADAPTER"] = "1"
     if args.no_4bit:

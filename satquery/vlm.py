@@ -434,6 +434,13 @@ class VLMClient:
 
         # Load LoRA adapter only if it is genuinely compatible (skip dummy or mismatched adapters)
         disable_adapter = os.environ.get("SATQUERY_DISABLE_ADAPTER", "0").strip().lower() in {"1", "true", "yes"}
+        try:
+            adapter_scale = float(os.environ.get("SATQUERY_ADAPTER_SCALE", "1.0"))
+        except ValueError:
+            adapter_scale = 1.0
+        if adapter_scale <= 0.0:
+            disable_adapter = True
+
         if self.adapter_path and not disable_adapter:
             valid, reason = is_compatible_peft_adapter(
                 self.adapter_path,
@@ -445,6 +452,19 @@ class VLMClient:
 
                     logger.info("Loading PEFT LoRA adapter from %s", self.adapter_path)
                     self._model = PeftModel.from_pretrained(self._model, self.adapter_path)
+                    if adapter_scale != 1.0:
+                        scaled_layers = 0
+                        for module in self._model.modules():
+                            scaling = getattr(module, "scaling", None)
+                            if isinstance(scaling, dict):
+                                for k in list(scaling.keys()):
+                                    scaling[k] = scaling[k] * adapter_scale
+                                scaled_layers += 1
+                        logger.info(
+                            "Scaled LoRA adapter strength to %.2f across %d modules.",
+                            adapter_scale,
+                            scaled_layers,
+                        )
                     self._model.eval()
                     self._adapter_applied = True
                     logger.info("LoRA adapter loaded successfully.")
